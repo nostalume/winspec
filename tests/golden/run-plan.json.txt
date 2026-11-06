@@ -1,1 +1,0 @@
-{"command":"run","diagnostics":[],"results":{"actions":[{"name":"hello","result":{"Arguments":["secret-argument"],"Interactive":false,"Opaque":true,"Source":"<SCRIPT>","Status":"Planned"}}]},"schemaVersion":1,"status":"Planned"}

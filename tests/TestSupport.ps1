@@ -1,3 +1,6 @@
+Import-Module (Join-Path $PSScriptRoot '../src/cli.psm1') -ErrorAction Stop
+Import-Module (Join-Path $PSScriptRoot '../src/command.psm1') -ErrorAction Stop
+
 # The shared test-process boundary owns independent pipes, outer timeout and
 # teardown. Fixtures and semantic assertions remain in their respective suites.
 function Invoke-TestProcess {
@@ -41,4 +44,11 @@ function Invoke-TestProcess {
         try { if ($started -and (-not $process.HasExited -or -not $stdout.IsCompleted -or -not $stderr.IsCompleted)) { Stop-ProviderProcessTree $process } }
         finally { $process.Dispose() }
     }
+}
+
+function Invoke-TestCommand {
+    param([string[]]$Arguments)
+    $outcome = Read-WinSpecInvocation $Arguments
+    if (-not $outcome.Result) { $outcome = Invoke-WinSpecCommand $outcome.Values }
+    return $outcome
 }

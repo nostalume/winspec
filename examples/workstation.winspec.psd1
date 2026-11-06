@@ -1,5 +1,6 @@
 @{
-    SchemaVersion = 1
+    SchemaVersion = 2
+    Registry = @{ Explorer = @{ ShowFileExt = $true } }
     Actions = @{
         activateWindows = @{
             Use = 'MicrosoftActivation'
@@ -28,7 +29,7 @@
                 @{ Run = 'activateOffice' }
                 @{ Capture = @{
                         Output = './observed.winspec.psd1'
-                        Providers = @('Registry', 'Service', 'Feature')
+                        Providers = @('Registry')
                     } }
             )
         }

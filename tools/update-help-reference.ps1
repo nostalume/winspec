@@ -3,7 +3,7 @@ param([switch]$Check)
 
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$entry = Join-Path $root 'winspec/winspec.ps1'
+$entry = Join-Path $root 'src/cli.psm1'
 $errors = $null
 $tokens = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($entry, [ref]$tokens, [ref]$errors)
@@ -47,7 +47,7 @@ foreach ($name in $options.Keys) {
 }
 $lines += '<!-- END GENERATED CLI OPTIONS -->'
 $generated = $lines -join "`n"
-$path = Join-Path $root 'docs/api.md'
+$path = Join-Path $root 'docs/API.md'
 $original = [IO.File]::ReadAllText($path).Replace("`r`n", "`n")
 $pattern = '(?s)<!-- BEGIN GENERATED CLI OPTIONS.*?<!-- END GENERATED CLI OPTIONS -->'
 if (-not [regex]::IsMatch($original, $pattern)) { throw 'MissingHelpReferenceMarkers' }

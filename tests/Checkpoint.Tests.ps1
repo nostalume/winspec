@@ -1,10 +1,26 @@
 # Checkpoint and rollback safety tests for WinSpec
 
 BeforeAll {
-    $winspecRoot = Join-Path (Join-Path $PSScriptRoot "..") "winspec"
-    Import-Module (Join-Path $winspecRoot "logging.psm1") -Force -Global
-    Import-Module (Join-Path $winspecRoot "windows.psm1") -Force -Global
-    Import-Module (Join-Path $winspecRoot "checkpoint.psm1") -Force -Global
+    $winspecRoot = Join-Path (Join-Path $PSScriptRoot "..") "src"
+    Import-Module (Join-Path $winspecRoot "logging.psm1") -Global
+    Import-Module (Join-Path $winspecRoot "windows.psm1") -Global
+    Import-Module (Join-Path $winspecRoot "checkpoint.psm1") -Global
+    # These tests own only the restore adapter contract. Avoid loading the
+    # Windows compatibility session merely to obtain metadata for mocks.
+    InModuleScope checkpoint {
+        function script:Checkpoint-Computer {
+            [CmdletBinding()]param([string]$Description, [string]$RestorePointType)
+            throw 'Restore adapter must be mocked'
+        }
+        function script:Get-ComputerRestorePoint {
+            [CmdletBinding()]param()
+            throw 'Restore adapter must be mocked'
+        }
+        function script:Restore-Computer {
+            [CmdletBinding()]param([int]$RestorePoint)
+            throw 'Restore adapter must be mocked'
+        }
+    }
 }
 
 Describe "Checkpoint Safety" -Tag 'Unit' {

@@ -2,63 +2,91 @@ name: Create Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release:
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Get version from tag
-        id: get_version
+      - name: Verify version and archive
+        shell: bash
         run: |
-          # Remove 'v' prefix from version for scoop manifest
-          TAG=${GITHUB_REF#refs/tags/}
-          VER=${TAG#v}
-          echo "TAG=$TAG" >> $GITHUB_OUTPUT
-          echo "VER=$VER" >> $GITHUB_OUTPUT
+          tag=$GITHUB_REF_NAME
+          number='(0|[1-9][0-9]*)'
+          if [[ ! $tag =~ ^v$number\.$number\.$number(-(alpha|beta|rc)([.-]?[0-9]+)?)?$ ]]; then
+            echo "Invalid release tag: $tag" >&2
+            exit 1
+          fi
 
+          version=${tag#v}
+          root="${GITHUB_REPOSITORY##*/}-$version"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/archive/refs/tags/$tag.zip"
+          bin=src/winspec.ps1
+          if ! jq -e --arg version "$version" --arg url "$url" --arg root "$root" --arg bin "$bin" \
+            '.version == $version and .url == $url and .extract_dir == $root and .bin == $bin' winspec.json >/dev/null; then
+            echo "Scoop manifest does not match $tag" >&2
+            exit 1
+          fi
+
+          archive="$RUNNER_TEMP/winspec-release.zip"
+          curl --fail --silent --show-error --location --retry 2 --output "$archive" "$url"
+          unzip -p "$archive" "$root/winspec.json" | cmp winspec.json -
+          unzip -p "$archive" "$root/$bin" | cmp "$bin" -
+
+      - name: Require both Full jobs for the tagged commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/test.yml/runs" --method GET \
+            -f head_sha="$GITHUB_SHA" -f branch=main -f event=push -f status=success -F per_page=1 \
+            --jq '.workflow_runs[0] | select(. != null) | "\(.id)/attempts/\(.run_attempt)"')
+          if [[ -z $run ]]; then
+            echo "No successful Test WinSpec push run on main for $GITHUB_SHA" >&2
+            exit 1
+          fi
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs")
+          for job in 'test (powershell)' 'test (pwsh)'; do
+            if ! jq -e --arg job "$job" 'any(.jobs[]; .name == $job and .conclusion == "success" and
+              any(.steps[]; .name == "Run integration tests" and .conclusion == "success"))' <<< "$jobs" >/dev/null; then
+              echo "Missing successful Full test step in $job for run $run" >&2
+              exit 1
+            fi
+          done
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
-        with:
-          tag_name: ${{ steps.get_version.outputs.TAG }}
-          name: WinSpec ${{ steps.get_version.outputs.TAG }}
-          generate_release_notes: true
-          draft: false
-          prerelease: ${{ contains(steps.get_version.outputs.TAG, '-rc') || contains(steps.get_version.outputs.TAG, '-beta') || contains(steps.get_version.outputs.TAG, '-alpha') }}
-
-      - name: Update Scoop manifest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          TAG=${{ steps.get_version.outputs.VER }}
-
-          # Update winspec.json using jq
-          jq --arg version "$TAG" \
-             --arg url "https://github.com/nostalume/winspec/archive/refs/tags/v$TAG.zip" \
-             --arg extract_dir "winspec-$TAG" \
-             '.version = $version | .url = $url | .extract_dir = $extract_dir' \
-             winspec.json > winspec.json.tmp && mv winspec.json.tmp winspec.json
-
-      - name: Commit updated manifest
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add winspec.json
-          git commit -m "chore: update scoop manifest for ${{ steps.get_version.outputs.TAG }}" || echo "No changes to commit"
-
-      - name: Push changes
-        run: |
-          # Push to main branch with full refname
-          git push origin HEAD:refs/heads/main
+          tag=$GITHUB_REF_NAME
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)
+          if [[ $sha != "$GITHUB_SHA" ]]; then
+            echo "Release tag no longer points to $GITHUB_SHA" >&2
+            exit 1
+          fi
+          flags=()
+          if [[ $tag == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "WinSpec $tag" --generate-notes "${flags[@]}"

@@ -1,1 +1,0 @@
-{"command":"validate","diagnostics":[],"results":{"valid":true,"validation":{"mode":"Structural","subjects":[]}},"schemaVersion":1,"status":"Succeeded"}

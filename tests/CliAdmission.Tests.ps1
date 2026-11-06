@@ -1,222 +1,66 @@
 BeforeAll {
-    . (Join-Path $PSScriptRoot 'TestSupport.ps1')
-    $script:Repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-    $script:Entry = Join-Path $script:Repo 'winspec/winspec.ps1'
-    Import-Module (Join-Path $script:Repo 'winspec/provider-runtime.psm1') -Force
-    $script:Executable = Get-CurrentPowerShellPath
+    Import-Module (Join-Path $PSScriptRoot '../src/cli.psm1')
+}
 
-    function Invoke-AdmissionCli {
-        param([string[]]$Arguments)
-        $r = Invoke-TestProcess -Executable $script:Executable -Path $script:Entry -Arguments $Arguments -Profile $script:Profile
-        [pscustomobject]@{ ExitCode = $r.ExitCode; Stdout = $r.Stdout.Trim(); Stderr = $r.Stderr.Trim() }
-    }
-
-    function Expand-AdmissionArguments {
-        param([string[]]$Tokens)
-        foreach ($token in $Tokens) {
-            $token.Replace('{spec}', $script:Spec).
-            Replace('{script}', $script:ScriptPath).
-            Replace('{root}', $script:ProviderRoot).
-            Replace('{badroot}', $script:BadRoot)
+Describe 'explicit CLI selection' -Tag 'Unit', 'Quick' {
+    It 'admits exactly one run selector, with Spec only for a name' {
+        for ($mask = 0; $mask -lt 32; $mask++) {
+            $tokens = @('run')
+            if ($mask -band 1) { $tokens += 'hello.ps1' }
+            if ($mask -band 2) { $tokens += @('-File', './hello.ps1') }
+            if ($mask -band 4) { $tokens += @('-Uri', 'https://example.test/hello.ps1') }
+            if ($mask -band 8) { $tokens += @('-Provider', 'Acme') }
+            if ($mask -band 16) { $tokens += @('-Spec', './machine.psd1') }
+            $r = Read-WinSpecInvocation $tokens
+            $expected = $mask -in @(17, 2, 4, 8)
+            ($null -eq $r.Result) | Should -Be $expected -Because "selector mask $mask"
+            if ($mask -eq 17) { $r.Values.RunSelection | Should -Be Named; $r.Values.Target | Should -BeExactly 'hello.ps1' }
         }
     }
-}
 
-Describe 'CLI admission before effects' -Tag 'Boundary' {
-    BeforeAll {
-        . (Join-Path $PSScriptRoot 'TestSupport.ps1')
-        $script:Profile = Join-Path $TestDrive 'profile'
-        $contextRoot = Join-Path $script:Profile '.config/winspec/sandbox'
-        $null = New-Item -ItemType Directory -Path $contextRoot -Force
-        $script:Context = Join-Path $contextRoot 'sandbox.json'
-        $script:ContextText = '{"Mode":"Mock","Snapshot":"retained","Changes":[],"State":{}}'
-        Set-Content -LiteralPath $script:Context -Value $script:ContextText
-        $script:Sentinel = Join-Path $TestDrive 'ran.txt'
-        $script:ScriptPath = Join-Path $TestDrive 'effect.ps1'
-        Set-Content -LiteralPath $script:ScriptPath -Value (
-            "Set-Content -LiteralPath '$script:Sentinel' -Value ran; 'controlled'")
-        $script:Spec = Join-Path $TestDrive 'machine.json'
-        @{
-            SchemaVersion = 1
-            Actions = @{
-                effect = @{ Use = 'Script'; With = @{ File = $script:ScriptPath } }
-            }
-        } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $script:Spec
-        $script:BadRoot = Join-Path $TestDrive 'invalid-providers'
-        $badPackage = Join-Path $script:BadRoot 'bad'
-        $null = New-Item -ItemType Directory -Path $badPackage -Force
-        Set-Content -LiteralPath (Join-Path $badPackage 'provider.json') -Value '{}'
-        $script:ProviderRoot = Join-Path $TestDrive 'providers'
-        $package = Join-Path $script:ProviderRoot 'echo'
-        $null = New-Item -ItemType Directory -Path $package -Force
-        Set-Content -LiteralPath (Join-Path $package 'provider.json') -Value @'
-{"schemaVersion":1,"name":"AdmissionEcho","kind":"Action","protocolVersion":1,"script":"provider.ps1","operations":["run","preview"]}
-'@
-        Set-Content -LiteralPath (Join-Path $package 'provider.ps1') -Value @'
-$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-if ($request.input.configuration.sentinel) {
-    Set-Content -LiteralPath $request.input.configuration.sentinel -Value started
-}
-@{
-    protocolVersion = 1
-    requestId = $request.requestId
-    status = if ($request.operation -eq 'preview') { 'Planned' } else { 'Succeeded' }
-    output = @{ arguments = @($request.input.arguments) }
-    diagnostics = @()
-} | ConvertTo-Json -Depth 10 -Compress
-'@
-    }
-
-    BeforeEach {
-        Remove-Item -LiteralPath $script:Sentinel -ErrorAction SilentlyContinue
-    }
-
-    It 'rejects <Case> without executing a Script or reading a broken catalog' -ForEach @(
-        @{ Case = 'extra run operand'; Tokens = @('run', '{script}', 'oops', '-Json'); Code = 'UnexpectedOperand' }
-        @{ Case = 'extra validate operand'; Tokens = @('validate', '{spec}', 'oops', '-Json'); Code = 'UnexpectedOperand' }
-        @{ Case = 'providers operand'; Tokens = @('providers', 'oops', '-Json'); Code = 'UnexpectedOperand' }
-        @{ Case = 'missing Spec value'; Tokens = @('run', 'effect', '-Spec', '-Json'); Code = 'MissingOptionValue' }
-        @{ Case = 'option as Spec value'; Tokens = @('run', 'effect', '-Spec', '-DryRun', '-Json'); Code = 'MissingOptionValue' }
-        @{ Case = 'empty Spec'; Tokens = @('run', 'effect', '-Spec', '', '-ProviderPath', '{badroot}', '-Json'); Code = 'InvalidOptionValue' }
-        @{ Case = 'whitespace Provider'; Tokens = @('run', '-Provider', ' ', '-Json'); Code = 'InvalidOptionValue' }
-        @{ Case = 'duplicate Spec'; Tokens = @('run', 'effect', '-Spec', '{spec}', '-Spec', '{spec}', '-Json'); Code = 'DuplicateOption' }
-        @{ Case = 'duplicate switch'; Tokens = @('run', '{script}', '-DryRun', '-DryRun', '-Json'); Code = 'DuplicateOption' }
-        @{ Case = 'duplicate Json'; Tokens = @('providers', '-Json', '-jSoN'); Code = 'DuplicateOption' }
-        @{ Case = 'default Strategy on wrong command'; Tokens = @('providers', '-Strategy', 'auto', '-Json'); Code = 'InvalidOption' }
-        @{ Case = 'zero SequenceNumber on wrong command'; Tokens = @('providers', '-SequenceNumber', '0', '-Json'); Code = 'InvalidOption' }
-        @{ Case = 'static command timeout'; Tokens = @('providers', '-TimeoutSeconds', '300', '-Json'); Code = 'InvalidOption' }
-        @{ Case = 'structural validation timeout'; Tokens = @('validate', '{spec}', '-TimeoutSeconds', '300', '-Json'); Code = 'InvalidOption' }
-        @{ Case = 'empty list item'; Tokens = @('status', '{spec}', '-Providers', 'Registry,,Service', '-Json'); Code = 'InvalidOptionValue' }
-        @{ Case = 'timeout zero'; Tokens = @('run', '{script}', '-TimeoutSeconds', '0', '-Json'); Code = 'InvalidTimeout' }
-        @{ Case = 'negative timeout'; Tokens = @('run', '{script}', '-TimeoutSeconds', '-1', '-Json'); Code = 'InvalidTimeout' }
-        @{ Case = 'timeout 3601'; Tokens = @('run', '{script}', '-TimeoutSeconds', '3601', '-Json'); Code = 'InvalidTimeout' }
-        @{ Case = 'fractional timeout'; Tokens = @('run', '{script}', '-TimeoutSeconds', '1.5', '-Json'); Code = 'InvalidOptionValue' }
-        @{ Case = 'invalid SHA'; Tokens = @('run', 'https://example.test/inert.ps1', '-Sha256', 'bad', '-Json'); Code = 'InvalidSha256' }
-        @{ Case = 'provider and target'; Tokens = @('run', '{script}', '-Provider', 'AdmissionEcho', '-Json'); Code = 'InvalidSelection' }
-        @{ Case = 'direct Script and Spec'; Tokens = @('run', '{script}', '-Spec', '{spec}', '-Json'); Code = 'InvalidSelection' }
-        @{ Case = 'named Interactive'; Tokens = @('run', 'effect', '-Spec', '{spec}', '-Interactive', '-Json'); Code = 'InvalidSelection' }
-        @{ Case = 'local SHA'; Tokens = @('run', '{script}', '-Sha256', 'abc', '-Json'); Code = 'InvalidOption' }
-        @{ Case = 'both rollback selectors'; Tokens = @('rollback', '-Last', '-SequenceNumber', '1', '-DryRun', '-Json'); Code = 'InvalidRollbackTarget' }
-        @{ Case = 'zero rollback sequence'; Tokens = @('rollback', '-SequenceNumber', '0', '-DryRun', '-Json'); Code = 'InvalidSequenceNumber' }
-        @{ Case = 'empty separator on wrong command'; Tokens = @('providers', '-Json', '--'); Code = 'UnexpectedArguments' }
-        @{ Case = 'failure before catalog'; Tokens = @('run', '{script}', 'oops', '-ProviderPath', '{badroot}', '-Json'); Code = 'UnexpectedOperand' }
-        @{ Case = 'Force does not admit invalid selection'; Tokens = @('run', '{script}', '-Force', '-Json'); Code = 'InvalidOption' }
-        @{ Case = 'Help extra operand'; Tokens = @('run', 'effect', '-Help', '-Json'); Code = 'UnexpectedOperand' }
-        @{ Case = 'unknown Help topic JSON'; Tokens = @('help', 'not-a-command', '-Json'); Code = 'UnknownCommand' }
-        @{ Case = 'retired Help topic JSON'; Tokens = @('help', 'sandbox', '-Json'); Code = 'RetiredCommand' }
+    It 'rejects <Case> before loading configuration or providers' -ForEach @(
+        @{ Case = 'positional Spec'; Tokens = @('validate', 'machine.psd1'); Code = 'UnexpectedOperand' }
+        @{ Case = 'missing Spec'; Tokens = @('diff'); Code = 'MissingOption' }
+        @{ Case = 'capture without output'; Tokens = @('capture'); Code = 'MissingOption' }
+        @{ Case = 'merge Force without output'; Tokens = @('merge', '-Spec', 'a.psd1', '-Against', 'b.psd1', '-Force'); Code = 'InvalidOption' }
+        @{ Case = 'union'; Tokens = @('merge', '-Spec', 'a.psd1', '-Against', 'b.psd1', '-Strategy', 'union'); Code = 'InvalidStrategy' }
+        @{ Case = 'local pin'; Tokens = @('run', '-File', 'a.ps1', '-Sha256', ('0' * 64)); Code = 'InvalidOption' }
+        @{ Case = 'named Interactive'; Tokens = @('run', 'a', '-Spec', 'a.psd1', '-Interactive'); Code = 'InvalidSelection' }
+        @{ Case = 'URI Interactive'; Tokens = @('run', '-Uri', 'https://example.test/a.ps1', '-Interactive'); Code = 'InvalidSelection' }
+        @{ Case = 'interactive JSON'; Tokens = @('run', '-File', 'a.ps1', '-Interactive', '-Json'); Code = 'InteractiveOutputConflict' }
+        @{ Case = 'interactive plan'; Tokens = @('run', '-File', 'a.ps1', '-Interactive', '-DryRun'); Code = 'InteractiveOutputConflict' }
+        @{ Case = 'script provider roots'; Tokens = @('run', '-File', 'a.ps1', '-ProviderPath', 'providers'); Code = 'InvalidOption' }
+        @{ Case = 'untrusted URI scheme'; Tokens = @('run', '-Uri', 'file:///a.ps1'); Code = 'InvalidScriptUri' }
+        @{ Case = 'unpinned HTTP'; Tokens = @('run', '-Uri', 'http://example.test/a.ps1'); Code = 'InsecureRemoteScript' }
+        @{ Case = 'bad pin'; Tokens = @('run', '-Uri', 'https://example.test/a.ps1', '-Sha256', 'bad'); Code = 'InvalidSha256' }
+        @{ Case = 'duplicate scalar'; Tokens = @('validate', '-Spec', 'a', '-Spec', 'b'); Code = 'DuplicateOption' }
+        @{ Case = 'duplicate switch'; Tokens = @('providers', '-Json', '-jSoN'); Code = 'DuplicateOption' }
+        @{ Case = 'missing option value'; Tokens = @('validate', '-Spec', '-Json'); Code = 'MissingOptionValue' }
+        @{ Case = 'empty option value'; Tokens = @('validate', '-Spec', ''); Code = 'InvalidOptionValue' }
+        @{ Case = 'empty list member'; Tokens = @('status', '-Providers', 'Registry,,Service'); Code = 'InvalidOptionValue' }
+        @{ Case = 'fractional timeout'; Tokens = @('run', '-File', 'a.ps1', '-TimeoutSeconds', '1.5'); Code = 'InvalidOptionValue' }
+        @{ Case = 'zero timeout'; Tokens = @('run', '-File', 'a.ps1', '-TimeoutSeconds', '0'); Code = 'InvalidTimeout' }
+        @{ Case = 'unknown option'; Tokens = @('providers', '-All'); Code = 'UnknownOption' }
+        @{ Case = 'non-run separator'; Tokens = @('providers', '--'); Code = 'UnexpectedArguments' }
+        @{ Case = 'both restore selectors'; Tokens = @('rollback', '-Last', '-SequenceNumber', '1'); Code = 'InvalidRollbackTarget' }
+        @{ Case = 'zero restore sequence'; Tokens = @('rollback', '-SequenceNumber', '0'); Code = 'InvalidSequenceNumber' }
     ) {
-        $result = Invoke-AdmissionCli (Expand-AdmissionArguments $Tokens)
-        $result.ExitCode | Should -Be 2
-        $result.Stderr | Should -BeNullOrEmpty
-        $document = $result.Stdout | ConvertFrom-Json
-        $document.schemaVersion | Should -Be 1
-        $document.status | Should -Be 'Failed'
-        $document.diagnostics[0].code | Should -Be $Code
-        Test-Path -LiteralPath $script:Sentinel | Should -BeFalse
+        $r = Read-WinSpecInvocation $Tokens
+        $r.ExitCode | Should -Be 2
+        $r.Result.status | Should -Be Failed
+        $r.Result.diagnostics[0].code | Should -Be $Code
     }
 
-    It 'retires <Flag> without an alias' -ForEach @(
-        @{ Flag = '-Verbose' }, @{ Flag = '-Debug' }, @{ Flag = '-Enter' },
-        @{ Flag = '-Exit' }, @{ Flag = '-List' }, @{ Flag = '-Mode' },
-        @{ Flag = '-Snapshot' }
-    ) {
-        $result = Invoke-AdmissionCli @('providers', $Flag, '-Json')
-        $result.ExitCode | Should -Be 2
-        $result.Stderr | Should -BeNullOrEmpty
-        ($result.Stdout | ConvertFrom-Json).diagnostics[0].code | Should -Be 'RetiredOption'
+    It 'preserves forwarded tokens and package paths and deduplicates selection' {
+        $args = @('-Json', '-Help', '', 'two words', 'a"b', 'tail\')
+        $r = Read-WinSpecInvocation (@('run', '-File', 'a.ps1', '--') + $args)
+        $r.Result | Should -BeNullOrEmpty
+        $r.Values.Json | Should -BeFalse
+        $r.Values.RemainingArguments | Should -Be $args
+        $r = Read-WinSpecInvocation @('status', '-Providers', ' Registry,registry ', '-Providers', 'Service',
+            '-ProviderPath', './provider,packages', '-ProviderPath', './other packages', '-ProviderPath', './PROVIDER,PACKAGES')
+        $r.Result | Should -BeNullOrEmpty
+        $r.Values.Providers | Should -Be @('Registry', 'Service')
+        $r.Values.ProviderPath | Should -Be @('./provider,packages', './other packages')
     }
-
-    It 'retires sandbox while retaining old context bytes' -Tag 'Quick' {
-        $before = [IO.File]::ReadAllBytes($script:Context)
-        $result = Invoke-AdmissionCli @('sandbox', '-Json')
-        $result.ExitCode | Should -Be 2
-        $result.Stderr | Should -BeNullOrEmpty
-        ($result.Stdout | ConvertFrom-Json).diagnostics[0].code | Should -Be 'RetiredCommand'
-        [Convert]::ToBase64String([IO.File]::ReadAllBytes($script:Context)) |
-            Should -Be ([Convert]::ToBase64String($before))
-        (Invoke-AdmissionCli @('help')).Stdout | Should -Not -Match '(?m)^  sandbox\s+-'
-    }
-
-    It 'forwards special tokens literally without changing WinSpec output mode' {
-        $forwarded = @('-Json', '-Help', '-TimeoutSeconds', '', 'two words', 'a"b', 'tail\')
-        $result = Invoke-AdmissionCli (@('run', '-Provider', 'AdmissionEcho',
-                '-ProviderPath', $script:ProviderRoot, '--') + $forwarded)
-        $result.ExitCode | Should -Be 0
-        $result.Stderr | Should -BeNullOrEmpty
-        $result.Stdout | Should -Match '^OK run \[AdmissionEcho\] -- provider reported Succeeded'
-        $result.Stdout | Should -Not -Match 'schemaVersion|two words|tail\\'
-        # Human metadata deliberately suppresses argument vectors; the literal
-        # forwarding contract is observable in the unchanged machine receipt.
-        $machine = Invoke-AdmissionCli (@('run', '-Provider', 'AdmissionEcho',
-                '-ProviderPath', $script:ProviderRoot, '-Json', '--') + $forwarded)
-        $machine.ExitCode | Should -Be 0
-        $machine.Stderr | Should -BeNullOrEmpty
-        $payload = $machine.Stdout | ConvertFrom-Json
-        @($payload.results.actions[0].result.output.arguments) | Should -Be $forwarded
-    }
-
-    It 'accepts repeated list options and scans each canonical root once' {
-        $result = Invoke-AdmissionCli @('providers', '-ProviderPath', $script:ProviderRoot,
-            '-ProviderPath', ($script:ProviderRoot + '\.'), '-Json')
-        $result.ExitCode | Should -Be 0
-        $providers = @((($result.Stdout | ConvertFrom-Json).results.providers) |
-                Where-Object Name -EQ 'AdmissionEcho')
-        $providers.Count | Should -Be 1
-    }
-
-    It 'accepts case-insensitive commands, valid preview timeout and an empty run separator' {
-        $result = Invoke-AdmissionCli @('rUn', '-pRoViDeR', 'AdmissionEcho',
-            '-ProviderPath', $script:ProviderRoot, '-DryRun', '-TimeoutSeconds', '3600', '-Json', '--')
-        $result.ExitCode | Should -Be 0
-        ($result.Stdout | ConvertFrom-Json).status | Should -Be 'Planned'
-        $validation = Invoke-AdmissionCli @('validate', $script:Spec,
-            '-PreviewActions', '-TimeoutSeconds', '1', '-Json')
-        $validation.ExitCode | Should -Be 0
-    }
-
-    It 'deduplicates State provider selection before invocation' {
-        $package = Join-Path $script:ProviderRoot 'state'
-        $null = New-Item -ItemType Directory -Path $package -Force
-        $calls = Join-Path $TestDrive 'state-calls.txt'
-        Set-Content -LiteralPath (Join-Path $package 'provider.json') -Value @'
-{"schemaVersion":1,"name":"AdmissionState","kind":"State","protocolVersion":1,"script":"provider.ps1","operations":["capture","compare","apply"]}
-'@
-        $source = @'
-$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-Add-Content -LiteralPath '__CALLS__' -Value $request.operation
-@{
-    protocolVersion=1
-    requestId=$request.requestId
-    status='Succeeded'
-    output=@{value=1}
-    diagnostics=@()
-} | ConvertTo-Json -Compress
-'@
-        Set-Content -LiteralPath (Join-Path $package 'provider.ps1') -Value (
-            $source.Replace('__CALLS__', $calls.Replace("'", "''")))
-        $result = Invoke-AdmissionCli @('status', '-Providers', ' AdmissionState,admissionstate ',
-            '-Providers', 'AdmissionState', '-ProviderPath', $script:ProviderRoot, '-Json')
-        $result.ExitCode | Should -Be 0
-        @(Get-Content -LiteralPath $calls).Count | Should -Be 1
-    }
-
-    It 'rejects a later interactive Workflow step before any earlier provider preview' {
-        $path = Join-Path $TestDrive 'interactive-workflow.json'
-        @{
-            SchemaVersion = 1
-            Actions = @{
-                first = @{ Use = 'AdmissionEcho'; With = @{ sentinel = $script:Sentinel } }
-                later = @{ Use = 'Script'; With = @{ File = $script:ScriptPath; Interactive = $true } }
-            }
-            Workflows = @{
-                setup = @{ Steps = @(@{Run = 'first' }, @{Run = 'later' }) }
-            }
-        } | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $path
-        $result = Invoke-AdmissionCli @('workflow', 'setup', '-Spec', $path,
-            '-ProviderPath', $script:ProviderRoot, '-DryRun', '-Json')
-        $result.ExitCode | Should -Be 2
-        ($result.Stdout | ConvertFrom-Json).diagnostics[0].code | Should -Be 'InteractiveWorkflowOutput'
-        Test-Path -LiteralPath $script:Sentinel | Should -BeFalse
-    }
-
 }

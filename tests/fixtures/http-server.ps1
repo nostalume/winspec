@@ -1,21 +1,19 @@
 param(
-    [Parameter(Mandatory)][int]$Port,
+    [Parameter(Mandatory)][Net.Sockets.TcpListener]$Listener,
     [Parameter(Mandatory)][string]$ContentPath,
-    [Parameter(Mandatory)][string]$ReadyPath,
     [Parameter(Mandatory)][string]$RequestLogPath,
     [ValidateRange(1, 20)][int]$RequestCount = 1,
     [ValidateRange(0, 10)][int]$RedirectCount = 0,
     [switch]$OmitContentLength,
     [int]$ChunkDelayMilliseconds = 0,
+    [int]$HeaderDelayMilliseconds = 0,
     [int]$ChunkBytes = [int]::MaxValue
 )
 
 if ($ChunkDelayMilliseconds -and -not $PSBoundParameters.ContainsKey('ChunkBytes')) { $ChunkBytes = 1024 }
 
-$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port)
 try {
-    $listener.Start()
-    [IO.File]::WriteAllText($ReadyPath, 'ready')
+    $port = $Listener.LocalEndpoint.Port
     for ($index = 0; $index -lt $RequestCount; $index++) {
         $client = $listener.AcceptTcpClient()
         try {
@@ -26,6 +24,7 @@ try {
             }
             [IO.File]::AppendAllText($RequestLogPath, $requestLine + "`n")
 
+            if ($HeaderDelayMilliseconds) { Start-Sleep -Milliseconds $HeaderDelayMilliseconds }
             if ($index -lt $RedirectCount) {
                 $location = "http://127.0.0.1:$Port/redirect-$index"
                 $header = "HTTP/1.1 302 Found`r`nLocation: $location`r`n" +

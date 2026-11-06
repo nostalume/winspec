@@ -1,1 +1,0 @@
-{"command":"capture","diagnostics":[],"results":{"path":"<OUTPUT>","providers":["HumanState"]},"schemaVersion":1,"status":"Succeeded"}

@@ -1,5 +1,5 @@
 @{
-    SchemaVersion = 1
+    SchemaVersion = 2
     Actions = @{
         hello = @{
             Use = 'Script'

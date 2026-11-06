@@ -1,6 +1,6 @@
 BeforeAll {
     $script:Repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-    Import-Module (Join-Path $script:Repo 'winspec/provider-runtime.psm1') -Force
+    Import-Module (Join-Path $script:Repo 'src/provider-runtime.psm1')
     . (Join-Path $PSScriptRoot 'TestSupport.ps1')
     $script:Fixture = Join-Path $TestDrive 'process'
     $null = New-Item -ItemType Directory -Path $script:Fixture
@@ -8,52 +8,62 @@ BeforeAll {
     $compiler = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
     & $compiler /nologo /target:exe "/out:$script:Native" (Join-Path $PSScriptRoot 'fixtures/process-fixture.cs')
     if ($LASTEXITCODE -ne 0) { throw 'LifecycleFixtureCompilationFailed' }
-}
-
-Describe 'one operation deadline and owned process cleanup' -Tag 'Boundary', 'Safety' {
-    AfterEach {
+    function Stop-TestNativeChildren {
         # All IDs come from this suite's unique, compiled, disposable fixture.
-        foreach ($file in Get-ChildItem -LiteralPath $script:Fixture -Filter '*.pid') {
+        foreach ($file in Get-ChildItem -LiteralPath $script:Fixture -Filter '*.pid' -Recurse) {
             $child = Get-Process -Id ([int](Get-Content -LiteralPath $file.FullName)) -ErrorAction SilentlyContinue
             if ($child -and $child.Path -eq $script:Native) { $child.Kill(); $null = $child.WaitForExit(1000); $child.Dispose() }
             Remove-Item -LiteralPath $file.FullName
         }
     }
 
-    It 'bounds <Mode>, cleans its directory, and stops surviving descendants' -ForEach @(
-        @{ Mode = 'noinput'; Expected = '^ProviderTimeout:' },
-        @{ Mode = 'orphan'; Expected = '^ProviderTimeout:' },
-        @{ Mode = 'bad'; Expected = '^InvalidProviderResponse:' }
-    ) {
-        Set-Content -LiteralPath (Join-Path $script:Fixture 'mode.txt') -Value $Mode
-        $result = Join-Path $script:Fixture 'result.json'
-        { Invoke-TestProcess -Path (Join-Path $PSScriptRoot 'fixtures/lifecycle-probe.ps1') `
-                -Arguments @('-Repo', $script:Repo, '-Fixture', $script:Fixture, '-Mode', $Mode, '-Result', $result) `
-                -TimeoutSeconds 6 } | Should -Not -Throw
-        $r = Get-Content -Raw -LiteralPath $result | ConvertFrom-Json
-        $r.error | Should -Match $Expected
-        $r.elapsed | Should -BeLessThan 3.5
-        $r.cleanupError | Should -BeNullOrEmpty
-        @($r.newDirectories).Count | Should -Be 0
-        Test-Path -LiteralPath (Join-Path $script:Fixture 'root.pid') | Should -BeTrue
-        if ($Mode -in @('orphan', 'bad')) { Test-Path -LiteralPath (Join-Path $script:Fixture 'child.pid') | Should -BeTrue }
-        foreach ($file in Get-ChildItem -LiteralPath $script:Fixture -Filter '*.pid') {
-            Get-Process -Id ([int](Get-Content -LiteralPath $file.FullName)) -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
-        }
-    }
+}
 
-    It 'writes a large request while concurrently draining a large valid response' {
-        Set-Content -LiteralPath (Join-Path $script:Fixture 'mode.txt') -Value duplex
-        $result = Join-Path $script:Fixture 'duplex.json'
-        $process = Invoke-TestProcess -Path (Join-Path $PSScriptRoot 'fixtures/lifecycle-probe.ps1') `
-            -Arguments @('-Repo', $script:Repo, '-Fixture', $script:Fixture, '-Mode', 'duplex', '-Result', $result) `
-            -TimeoutSeconds 8
-        $process.ExitCode | Should -Be 0
-        $r = Get-Content -Raw -LiteralPath $result | ConvertFrom-Json
-        $r.error | Should -BeNullOrEmpty
-        $r.status | Should -Be 'Succeeded'
-        $r.length | Should -Be 1MB
-        @($r.newDirectories).Count | Should -Be 0
+Describe 'one operation deadline and owned process cleanup' -Tag 'Boundary', 'Safety' {
+    AfterEach { Stop-TestNativeChildren }
+    AfterAll { Stop-TestNativeChildren }
+
+    Context 'isolated native transport scenarios' {
+        BeforeAll {
+            $result = Join-Path $script:Fixture 'probes.json'
+            $process = Invoke-TestProcess -Path (Join-Path $PSScriptRoot 'fixtures/lifecycle-probe.ps1') `
+                -Arguments @('-Repo', $script:Repo, '-Fixture', $script:Fixture, '-Result', $result) -TimeoutSeconds 20
+            $process.ExitCode | Should -Be 0 -Because $process.Stderr
+            $script:Probes = @{}
+            foreach ($probe in (Get-Content -Raw -LiteralPath $result | ConvertFrom-Json)) {
+                $script:Probes[$probe.mode] = $probe
+            }
+            @($script:Probes.Keys).Count | Should -Be 4
+            @($script:Probes.Values.rootId | Sort-Object -Unique).Count | Should -Be 4
+            foreach ($probe in $script:Probes.Values) {
+                $probe.driverId | Should -Not -Be $PID
+                $probe.rootId | Should -Not -Be $probe.driverId
+            }
+        }
+
+        It 'bounds <Mode>, cleans its directory, and stops surviving descendants' -ForEach @(
+            @{ Mode = 'noinput'; Expected = '^ProviderTimeout:' },
+            @{ Mode = 'orphan'; Expected = '^ProviderTimeout:' },
+            @{ Mode = 'bad'; Expected = '^InvalidProviderResponse:' }
+        ) {
+            $r = $script:Probes[$Mode]
+            $r.error | Should -Match $Expected
+            $r.elapsed | Should -BeLessThan 3.5
+            $r.cleanupError | Should -BeNullOrEmpty
+            @($r.newDirectories).Count | Should -Be 0
+            $r.rootId | Should -BeGreaterThan 0
+            if ($Mode -in @('orphan', 'bad')) { $r.childId | Should -BeGreaterThan 0 }
+            @($r.liveIds).Count | Should -Be 0
+        }
+
+        It 'writes a large request while concurrently draining a large valid response' {
+            $r = $script:Probes['duplex']
+            $r.error | Should -BeNullOrEmpty
+            $r.status | Should -Be 'Succeeded'
+            $r.length | Should -Be 1MB
+            @($r.newDirectories).Count | Should -Be 0
+            @($r.liveIds).Count | Should -Be 0
+        }
     }
 
     It 'preserves a callback failure and reports cleanup failure rather than replacing it' {
@@ -168,11 +178,34 @@ Describe 'one operation deadline and owned process cleanup' -Tag 'Boundary', 'Sa
         }
     }
 
-    It 'keeps primary and cleanup diagnostics in one JSON document (workflow=<Workflow>)' -ForEach @(
-        @{ Workflow = $false }, @{ Workflow = $true }
+    It 'preserves primary and cleanup diagnostics at the <Boundary> boundary' -ForEach @(
+        @{ Workflow = $false; Boundary = 'CLI JSON' }, @{ Workflow = $true; Boundary = 'Workflow' }
     ) {
+        if ($Workflow) {
+            Import-Module (Join-Path $script:Repo 'src/actions.psm1')
+            Mock Invoke-PowerShellScript -ModuleName actions {
+                $failure = New-Object Exception('ScriptTimeout: controlled')
+                $failure.Data['WinSpecCode'] = 'ScriptTimeout'
+                $failure.Data['ProcessCleanupError'] = 'fixture cleanup failure'
+                throw $failure
+            }
+            $scriptPath = Join-Path $TestDrive 'sleep.ps1'
+            Set-Content $scriptPath 'exit 0'
+            $specPath = Join-Path $TestDrive 'failure.json'
+            @{SchemaVersion = 2; Actions = @{sleep = @{Use = 'Script'; With = @{File = $scriptPath } } }; Workflows = @{fail = @{Steps = @(@{Run = 'sleep' }, @{Run = 'sleep' }) } } } |
+                ConvertTo-Json -Depth 10 | Set-Content $specPath
+            $outcome = Invoke-TestCommand @('workflow', 'fail', '-Spec', $specPath, '-Json')
+            $outcome.ExitCode | Should -Be 4
+            $document = $outcome.Result
+            $document.status | Should -Be Failed
+            $document.schemaVersion | Should -Be 1
+            @($document.results.steps[0].Diagnostics.code) | Should -Be @('ScriptTimeout', 'ProcessCleanupError')
+            $document.results.steps[1].Status | Should -Be Skipped
+            Should -Invoke Invoke-PowerShellScript -ModuleName actions -Times 1 -Exactly
+            return
+        }
         $copy = Join-Path $TestDrive ('runtime-' + [guid]::NewGuid().ToString('N'))
-        Copy-Item -LiteralPath (Join-Path $script:Repo 'winspec') -Destination $copy -Recurse
+        Copy-Item -LiteralPath (Join-Path $script:Repo 'src') -Destination $copy -Recurse
         $runtime = Join-Path $copy 'provider-runtime.psm1'
         $source = [IO.File]::ReadAllText($runtime)
         $needle = 'Stop-ProviderProcessTree $process -StartedAt $startedAt'
@@ -181,25 +214,18 @@ Describe 'one operation deadline and owned process cleanup' -Tag 'Boundary', 'Sa
         [IO.File]::WriteAllText($runtime, $source.Replace($needle, $needle + "; throw 'fixture cleanup failure'"))
         $scriptPath = Join-Path $TestDrive 'sleep.ps1'
         Set-Content -LiteralPath $scriptPath -Value 'Start-Sleep -Seconds 10'
-        $tokens = @('run', $scriptPath, '-TimeoutSeconds', '1', '-Json')
-        if ($Workflow) {
-            $specPath = Join-Path $TestDrive 'failure.json'
-            @{ SchemaVersion = 1; Actions = @{ sleep = @{ Use = 'Script'; With = @{ File = $scriptPath } } }; Workflows = @{ fail = @{ Steps = @(@{ Run = 'sleep' }, @{ Run = 'sleep' }) } } } |
-                ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $specPath
-            $tokens = @('workflow', 'fail', '-Spec', $specPath, '-TimeoutSeconds', '1', '-Json')
-        }
+        $tokens = @('run', '-File', $scriptPath, '-TimeoutSeconds', '1', '-Json')
         $r = Invoke-TestProcess -Path (Join-Path $copy 'winspec.ps1') -Arguments $tokens
-        $r.ExitCode | Should -Be $(if ($Workflow) { 3 } else { 4 })
+        $r.ExitCode | Should -Be 4
         $r.Stderr | Should -BeNullOrEmpty
         $document = $r.Stdout | ConvertFrom-Json -ErrorAction Stop
         $document.schemaVersion | Should -Be 1
         $document.status | Should -Be Failed
-        $diagnostics = if ($Workflow) { $document.results.steps[0].Diagnostics } else { $document.diagnostics }
+        $diagnostics = $document.diagnostics
         @($diagnostics).Count | Should -Be 2
         $diagnostics[0].code | Should -Be ScriptTimeout
         $diagnostics[1].code | Should -Be ProcessCleanupError
         $diagnostics[1].message | Should -Match 'fixture cleanup failure'
-        if ($Workflow) { $document.results.steps[1].Status | Should -Be Skipped }
     }
 
     It 'refuses to delete a directory outside its invocation namespace' {
@@ -244,7 +270,7 @@ Describe 'one operation deadline and owned process cleanup' -Tag 'Boundary', 'Sa
     It 'preserves preview/execution counts and fresh processes for <Steps> Workflow steps (plan=<Plan>)' -ForEach @(
         @{ Steps = 2; Plan = $false }, @{ Steps = 2; Plan = $true }
     ) {
-        Import-Module (Join-Path $script:Repo 'winspec/workflow.psm1') -Force
+        Import-Module (Join-Path $script:Repo 'src/workflow.psm1')
         Set-Content -LiteralPath (Join-Path $script:Fixture 'mode.txt') -Value counter
         $log = Join-Path $script:Fixture 'operations.log'
         if (Test-Path $log) { Remove-Item -LiteralPath $log }

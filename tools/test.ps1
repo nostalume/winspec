@@ -15,6 +15,7 @@ Import-Module Pester -MinimumVersion 5.7.1 -ErrorAction Stop
 $configuration = New-PesterConfiguration
 $configuration.Run.Path = Join-Path $repo 'tests'
 $configuration.Run.PassThru = $true
+$configuration.TestRegistry.Enabled = $false
 $configuration.Run.SkipRemainingOnFailure = 'Run'
 if ($Profile -eq 'Quick') { $configuration.Filter.Tag = @('Unit', 'Quick') }
 $configuration.Output.Verbosity = 'Normal'

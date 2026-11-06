@@ -1,5 +1,5 @@
 @{
-    SchemaVersion = 1
+    SchemaVersion = 2
     Name = 'Offline CLI tour (no machine State)'
     Actions = @{
         hello = @{

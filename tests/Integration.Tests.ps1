@@ -1,225 +1,104 @@
 BeforeAll {
     . (Join-Path $PSScriptRoot 'TestSupport.ps1')
-    Import-Module (Join-Path $PSScriptRoot '../winspec/provider-runtime.psm1') -Force
-    $script:RepoRoot = Resolve-Path (Join-Path $PSScriptRoot '..')
-    $script:WinSpec = Join-Path (Join-Path $script:RepoRoot 'winspec') 'winspec.ps1'
-    function Invoke-WinSpecIntegration {
-        param([string[]]$Arguments)
-        $r = Invoke-TestProcess -Path $script:WinSpec -Arguments $Arguments
-        [pscustomobject]@{ ExitCode = $r.ExitCode; Text = ($r.Stdout + $r.Stderr).Trim() }
-    }
+    $script:Root = Join-Path $PSScriptRoot '../src'
+    Import-Module (Join-Path $script:Root 'state.psm1')
+    Import-Module (Join-Path $script:Root 'command.psm1')
+    Import-Module (Join-Path $script:Root 'provider-runtime.psm1')
 }
 
-Describe 'external state provider integration' -Tag 'Flow' {
+Describe 'external State selection and orchestration' -Tag 'Flow' {
     BeforeEach {
-        $script:ProviderRoot = Join-Path $TestDrive 'providers'
-        $script:Package = Join-Path $script:ProviderRoot 'acme'
-        New-Item -ItemType Directory -Path $script:Package -Force | Out-Null
-        $script:Sentinel = Join-Path $TestDrive 'provider-ran'
-        $providerSource = @'
-$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-Set-Content -LiteralPath $request.input.configuration.sentinel -Value $request.operation
-@{
-    protocolVersion=1
-    requestId=$request.requestId
-    status='Succeeded'
-    output=@{value=$request.input.configuration.value}
-    diagnostics=@()
-} | ConvertTo-Json -Depth 10 -Compress
-'@
-        Set-Content -LiteralPath (Join-Path $script:Package 'provider.ps1') -Value $providerSource
-        Set-Content -LiteralPath (Join-Path $script:Package 'provider.json') -Value (
-            '{"schemaVersion":1,"name":"Acme","kind":"State","protocolVersion":1,' +
-            '"script":"provider.ps1","operations":["capture","compare","apply"]}')
-        $script:Spec = Join-Path $TestDrive 'external.winspec.psd1'
-        Set-Content -LiteralPath $script:Spec -Value (
-            "@{ SchemaVersion=1; Acme=@{ value='observed'; sentinel='$script:Sentinel' } }")
-    }
-
-    It 'validates external configuration without executing provider code' {
-        $result = Invoke-WinSpecIntegration @('validate', $script:Spec, '-ProviderPath', $script:ProviderRoot, '-Json')
-        $result.ExitCode | Should -Be 0
-        Test-Path -LiteralPath $script:Sentinel | Should -BeFalse
-        $document = $result.Text | ConvertFrom-Json
-        $document.results.validation.mode | Should -Be 'Structural'
-        $document.results.validation.subjects[0].path | Should -Be 'Acme'
-        $document.results.validation.subjects[0].status | Should -Be 'NotRun'
-        @($document.diagnostics).Count | Should -Be 0
-    }
-
-
-    It 'routes selected status to one external provider process' {
-        $result = Invoke-WinSpecIntegration @('status', $script:Spec, '-ProviderPath', $script:ProviderRoot,
-            '-Providers', 'Acme', '-Json')
-        $result.ExitCode | Should -Be 0
-        (Get-Content -Raw $script:Sentinel).Trim() | Should -Be 'capture'
-        ($result.Text | ConvertFrom-Json).results.state.Acme.value | Should -Be 'observed'
-    }
-
-    It 'does not execute a discovered external State provider without selection' {
-        $dormantPackage = Join-Path $script:ProviderRoot 'dormant'
-        $dormantSentinel = Join-Path $TestDrive 'dormant-ran'
-        $escapedSentinel = $dormantSentinel.Replace("'", "''")
-        New-Item -ItemType Directory -Path $dormantPackage -Force | Out-Null
-        Set-Content -LiteralPath (Join-Path $dormantPackage 'provider.json') `
-            -Value ('{"schemaVersion":1,"name":"Dormant","kind":"State",' +
-            '"protocolVersion":1,"script":"provider.ps1",' +
-            '"operations":["capture","compare","apply"]}')
-        Set-Content -LiteralPath (Join-Path $dormantPackage 'provider.ps1') `
-            -Value @"
-`$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-Set-Content -LiteralPath '$escapedSentinel' -Value `$request.operation
-`$status = if (`$request.operation -eq 'compare') { 'Unchanged' } else { 'Succeeded' }
-@{
-    protocolVersion = 1
-    requestId = `$request.requestId
-    status = `$status
-    output = @{}
-    diagnostics = @()
-} | ConvertTo-Json -Depth 10 -Compress
-"@
-
-        $result = Invoke-WinSpecIntegration @(
-            'status', '-ProviderPath', $script:ProviderRoot, '-Json')
-
-        $result.ExitCode | Should -Be 0
-        Test-Path -LiteralPath $dormantSentinel | Should -BeFalse
-        { $result.Text | ConvertFrom-Json } | Should -Not -Throw
-    }
-
-    It 'defaults a spec-scoped status to only the State sections in that spec' {
-        $dormantPackage = Join-Path $script:ProviderRoot 'dormant'
-        $dormantSentinel = Join-Path $TestDrive 'dormant-ran'
-        $escapedSentinel = $dormantSentinel.Replace("'", "''")
-        New-Item -ItemType Directory -Path $dormantPackage -Force | Out-Null
-        Set-Content -LiteralPath (Join-Path $dormantPackage 'provider.json') `
-            -Value ('{"schemaVersion":1,"name":"Dormant","kind":"State",' +
-            '"protocolVersion":1,"script":"provider.ps1",' +
-            '"operations":["capture","compare","apply"]}')
-        Set-Content -LiteralPath (Join-Path $dormantPackage 'provider.ps1') `
-            -Value @"
-`$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-Set-Content -LiteralPath '$escapedSentinel' -Value `$request.operation
-@{
-    protocolVersion = 1
-    requestId = `$request.requestId
-    status = 'Succeeded'
-    output = @{}
-    diagnostics = @()
-} | ConvertTo-Json -Depth 10 -Compress
-"@
-
-        $result = Invoke-WinSpecIntegration @(
-            'status', $script:Spec, '-ProviderPath', $script:ProviderRoot,
-            '-Json')
-
-        $result.ExitCode | Should -Be 0
-        Test-Path -LiteralPath $dormantSentinel | Should -BeFalse
-        $document = $result.Text | ConvertFrom-Json
-        @($document.results.state.psobject.Properties.Name) |
-            Should -Be @('Acme')
-    }
-
-    It 'keeps unrelated State packages inert for diff apply and Workflow Apply' {
-        $dormantPackage = Join-Path $script:ProviderRoot 'dormant'
-        $dormantSentinel = Join-Path $TestDrive 'dormant-ran'
-        $escapedSentinel = $dormantSentinel.Replace("'", "''")
-        New-Item -ItemType Directory -Path $dormantPackage -Force | Out-Null
-        Set-Content -LiteralPath (Join-Path $dormantPackage 'provider.json') `
-            -Value ('{"schemaVersion":1,"name":"Dormant","kind":"State",' +
-            '"protocolVersion":1,"script":"provider.ps1",' +
-            '"operations":["capture","compare","apply"]}')
-        Set-Content -LiteralPath (Join-Path $dormantPackage 'provider.ps1') `
-            -Value @"
-`$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-Set-Content -LiteralPath '$escapedSentinel' -Value `$request.operation
-`$status = if (`$request.operation -eq 'compare') { 'Unchanged' } else { 'Succeeded' }
-@{
-    protocolVersion = 1
-    requestId = `$request.requestId
-    status = `$status
-    output = @{ differences = @() }
-    diagnostics = @()
-} | ConvertTo-Json -Depth 10 -Compress
-"@
-        Set-Content -LiteralPath (Join-Path $script:Package 'provider.ps1') `
-            -Value @'
-$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-if ($request.input.configuration.sentinel) {
-    Set-Content -LiteralPath $request.input.configuration.sentinel -Value $request.operation
-}
-$status = switch ($request.operation) {
-    'capture' { 'Succeeded' }
-    'compare' { 'Unchanged' }
-    'apply' { 'Succeeded' }
-}
-$output = if ($request.operation -eq 'capture') {
-    @{ value = 'observed' }
-} else {
-    @{ differences = @() }
-}
-@{
-    protocolVersion = 1
-    requestId = $request.requestId
-    status = $status
-    output = $output
-    diagnostics = @()
-} | ConvertTo-Json -Depth 10 -Compress
-'@
-
-        foreach ($command in @('diff', 'apply')) {
-            $result = Invoke-WinSpecIntegration @(
-                $command, $script:Spec, '-ProviderPath',
-                $script:ProviderRoot, '-Json')
-            $result.ExitCode | Should -Be 0
-            Test-Path -LiteralPath $dormantSentinel | Should -BeFalse
+        $script:Calls = New-Object Collections.ArrayList
+        $script:Different = $false
+        $script:Catalog = @(
+            [pscustomobject]@{Name = 'Acme'; Kind = 'State'; Execution = 'Protocol'; Operations = @('capture', 'compare', 'apply') }
+            [pscustomobject]@{Name = 'Dormant'; Kind = 'State'; Execution = 'Protocol'; Operations = @('capture', 'compare', 'apply') }
+        )
+        Mock Get-ProviderCatalog -ModuleName command { $script:Catalog }
+        Mock Invoke-ExternalProvider -ModuleName state {
+            param($Provider, $Operation, $RequestInput)
+            $null = $script:Calls.Add([pscustomobject]@{Name = $Provider.Name; Operation = $Operation; Input = $RequestInput })
+            $status = if ($Operation -eq 'compare') { if ($script:Different) { 'Different' } else { 'Unchanged' } } else { 'Succeeded' }
+            @{Status = $status; Output = @{value = 'observed'; differences = @() }; Diagnostics = @() }
         }
-
-        Set-Content -LiteralPath $script:Spec -Value (
-            "@{ SchemaVersion=1; Acme=@{ value='observed'; sentinel='$script:Sentinel' }; " +
-            "Workflows=@{ setup=@{ Steps=@(@{ Apply=@{} }) } } }")
-        $workflow = Invoke-WinSpecIntegration @(
-            'workflow', 'setup', '-Spec', $script:Spec,
-            '-ProviderPath', $script:ProviderRoot, '-DryRun', '-Json')
-
-        $workflow.ExitCode | Should -Be 0
-        Test-Path -LiteralPath $dormantSentinel | Should -BeFalse
+        $script:Spec = Join-Path $TestDrive 'machine.json'
+        @{SchemaVersion = 2; Acme = @{value = 'desired' } } | ConvertTo-Json -Depth 10 | Set-Content $script:Spec
     }
 
-    It 'uses capture and compare before applying and rechecks at the effect seam' {
-        $log = Join-Path $TestDrive 'operations.txt'
-        $providerSource = @'
-$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-Add-Content -LiteralPath $request.input.configuration.log -Value $request.operation
-$status = switch ($request.operation) {
-    'capture' { 'Succeeded' }
-    'compare' { 'Different' }
-    'apply' { 'Succeeded' }
-}
-$output = if ($request.operation -eq 'capture') {
-    @{ value = 'actual' }
-} else {
-    @{ differences = @(@{ path = 'value'; kind = 'Changed' }) }
-}
-@{
-    protocolVersion = 1
-    requestId = $request.requestId
-    status = $status
-    output = $output
-    diagnostics = @()
-} | ConvertTo-Json -Depth 10 -Compress
-'@
-        Set-Content -LiteralPath (Join-Path $script:Package 'provider.ps1') `
-            -Value $providerSource
-        Set-Content -LiteralPath $script:Spec -Value (
-            "@{ SchemaVersion=1; Acme=@{ value='desired'; log='$log' } }")
+    It 'validates provider-owned configuration without execution' {
+        $r = Invoke-TestCommand @('validate', '-Spec', $script:Spec)
+        $r.ExitCode | Should -Be 0
+        $r.Result.results.validation.subjects[0].status | Should -Be NotRun
+        $script:Calls.Count | Should -Be 0
+    }
 
-        $result = Invoke-WinSpecIntegration @(
-            'apply', $script:Spec, '-ProviderPath', $script:ProviderRoot,
-            '-Providers', 'Acme', '-Json')
+    It 'restricts explicit selection to declared State when a spec is present' {
+        { Get-WinSpecObservedState -Catalog $script:Catalog -Spec @{Acme = @{} } -Providers Dormant } |
+            Should -Throw '*UndeclaredStateProvider*'
+        $script:Calls.Count | Should -Be 0
+        $r = Get-WinSpecObservedState -Catalog $script:Catalog -Providers Dormant
+        $r.Output.Values.Keys | Should -Be @('Dormant')
+        $script:Calls.Name | Should -Be @('Dormant')
+        $script:Calls[0].Input.configuration.Count | Should -Be 0
+    }
 
-        $result.ExitCode | Should -Be 0
-        @(Get-Content -LiteralPath $log) |
-            Should -Be @('capture', 'compare', 'capture', 'compare', 'apply')
+    It 'does not start any discovered external State without selection' {
+        $r = Get-WinSpecObservedState -Catalog $script:Catalog
+        $r.Output.Values.Count | Should -Be 0
+        $script:Calls.Count | Should -Be 0
+    }
+
+    It 'defaults spec-scoped observation to its present State sections' {
+        $r = Get-WinSpecObservedState -Catalog $script:Catalog -Spec @{Acme = @{value = 'desired' } }
+        $r.Output.Values.Acme.value | Should -Be observed
+        $script:Calls.Name | Should -Be @('Acme')
+        $script:Calls[0].Input.configuration.value | Should -Be desired
+    }
+
+    It 'keeps unrelated packages inert for diff apply and Workflow Apply' {
+        foreach ($command in 'diff', 'apply') {
+            $r = Invoke-TestCommand @($command, '-Spec', $script:Spec)
+            $r.ExitCode | Should -Be 0
+            $r.Result.status | Should -Be Unchanged
+        }
+        @{SchemaVersion = 2; Acme = @{}; Workflows = @{setup = @{Steps = @(@{Apply = @{} }) } } } | ConvertTo-Json -Depth 10 | Set-Content $script:Spec
+        $r = Invoke-TestCommand @('workflow', 'setup', '-Spec', $script:Spec, '-DryRun')
+        $r.ExitCode | Should -Be 0
+        @($script:Calls.Name | Select-Object -Unique) | Should -Be @('Acme')
+        @($script:Calls.Operation) | Should -Be @('capture', 'compare', 'capture', 'compare', 'capture', 'compare')
+    }
+
+    It 'delegates fresh observation and convergence to the apply owner' {
+        $script:Different = $true
+        $r = Invoke-TestCommand @('apply', '-Spec', $script:Spec)
+        $r.ExitCode | Should -Be 0
+        @($script:Calls.Operation) | Should -Be @('capture', 'compare', 'apply')
+        @($script:Calls.Name | Select-Object -Unique) | Should -Be @('Acme')
+        $script:Calls[2].Input.configuration.value | Should -Be desired
+    }
+    It 'retains an external provider failure while applying the remaining selected provider' {
+        Mock Invoke-ExternalProvider -ModuleName state {
+            param($Provider, $Operation)
+            if ($Provider.Name -eq 'Acme') {
+                return @{Status = 'Failed'; Output = @{changed = $true }; Diagnostics = @(@{code = 'ControlledFailure'; message = 'controlled'; severity = 'error' }) }
+            }
+            return @{Status = 'Succeeded'; Output = @{changed = $true }; Diagnostics = @() }
+        }
+        $result = Invoke-WinSpecStateApply -Spec @{Acme = @{}; Dormant = @{} } -Catalog $script:Catalog
+        @($result.Providers.Status) | Should -Be @('Failed', 'Succeeded')
+        $result.Status | Should -Be Failed
+        $result.Providers[0].Output.changed | Should -BeTrue
+        $result.Providers[0].Diagnostics[0].code | Should -Be ControlledFailure
+        Should -Invoke Invoke-ExternalProvider -ModuleName state -Times 2 -Exactly -ParameterFilter { $Operation -eq 'apply' }
+    }
+    It 'retains timeout classification after a failed execution phase' {
+        Mock Invoke-ExternalProvider -ModuleName state {
+            param($Operation)
+            if ($Operation -eq 'apply') { throw (New-WinSpecException ProviderTimeout 'controlled timeout') }
+            @{Status = $(if ($Operation -eq 'compare') { 'Different' } else { 'Succeeded' }); Output = @{}; Diagnostics = @() }
+        }
+        $result = Invoke-TestCommand @('apply', '-Spec', $script:Spec, '-Json')
+        $result.ExitCode | Should -Be 4
+        $result.Result.results.providers[0].Diagnostics[0].code | Should -Be ProviderTimeout
     }
 }

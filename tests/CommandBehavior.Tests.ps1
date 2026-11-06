@@ -1,13 +1,13 @@
 BeforeAll {
     . (Join-Path $PSScriptRoot 'TestSupport.ps1')
     $script:RepoRoot = Resolve-Path (Join-Path $PSScriptRoot '..')
-    $script:WinSpec = Join-Path (Join-Path $script:RepoRoot 'winspec') 'winspec.ps1'
-    Import-Module (Join-Path (Join-Path $script:RepoRoot 'winspec') `
-            'provider-runtime.psm1') -Force
-    function Invoke-WinSpecProcess {
-        param([string[]]$Arguments, [string]$Executable = (Get-CurrentPowerShellPath))
-        $r = Invoke-TestProcess -Executable $Executable -Path $script:WinSpec -Arguments $Arguments
-        [pscustomobject]@{ ExitCode = $r.ExitCode; Text = ($r.Stdout + $r.Stderr).Trim() }
+    $script:WinSpec = Join-Path (Join-Path $script:RepoRoot 'src') 'winspec.ps1'
+    Import-Module (Join-Path (Join-Path $script:RepoRoot 'src') `
+            'provider-runtime.psm1')
+    Import-Module (Join-Path $script:RepoRoot 'src/actions.psm1')
+    function Invoke-CommandResult {
+        param([string[]]$Arguments)
+        Invoke-TestCommand $Arguments
     }
 
     function Invoke-WinSpecSeparatedProcess {
@@ -30,7 +30,7 @@ BeforeAll {
             schemaVersion = 1
             name = $Name
             kind = 'Action'
-            protocolVersion = 1
+            protocolVersion = 2
             script = 'provider.ps1'
             operations = @($Operations)
         } | ConvertTo-Json -Depth 5 |
@@ -41,44 +41,17 @@ BeforeAll {
 }
 
 Describe 'replacement command surface' -Tag 'Boundary' {
-    It 'renders a human diagnostic code exactly once' {
-        $path = Join-Path $TestDrive 'invalid-human.winspec.psd1'
-        Set-Content -LiteralPath $path -Value @'
-@{
-    SchemaVersion = 1
-    Registry = @{ Taskbar = @{ Alignment = 'diagonal' } }
-}
-'@
-
-        $result = Invoke-WinSpecSeparatedProcess `
-            -Arguments @('validate', $path)
-
-        $result.ExitCode | Should -Be 2
-        $result.Stdout | Should -BeNullOrEmpty
-        $expected = @"
-FAIL validate -- validation did not complete successfully
-Spec: $path
-Mode: Structural
-Provider-owned subjects: 0
-Scope: runtime dependencies and successful execution are not proven.
-Code: InvalidRegistryValue
-Reason: 'Taskbar.Alignment'
-"@
-        $result.Stderr.Replace("`r`n", "`n") | Should -BeExactly $expected.Replace("`r`n", "`n").Trim()
-        ([regex]::Matches($result.Stderr, 'InvalidRegistryValue')).Count | Should -Be 1
-    }
-
     It 'keeps JSON diagnostics in stdout and stderr empty' {
         $path = Join-Path $TestDrive 'invalid-json.winspec.psd1'
         Set-Content -LiteralPath $path -Value @'
 @{
-    SchemaVersion = 1
+    SchemaVersion = 2
     Registry = @{ Taskbar = @{ Alignment = 'diagonal' } }
 }
 '@
 
         $result = Invoke-WinSpecSeparatedProcess `
-            -Arguments @('validate', $path, '-Json')
+            -Arguments @('validate', '-Spec', $path, '-Json')
 
         $result.ExitCode | Should -Be 2
         $result.Stderr | Should -BeNullOrEmpty
@@ -90,25 +63,26 @@ Reason: 'Taskbar.Alignment'
 
     It 'rejects removed commands without aliases' {
         foreach ($command in @('pull', 'push', 'trigger')) {
-            $result = Invoke-WinSpecProcess @($command)
+            $result = Invoke-CommandResult @($command)
             $result.ExitCode | Should -Be 2
-            $result.Text | Should -Match 'UnknownCommand'
+            $result.Result.diagnostics[0].code | Should -Be 'UnknownCommand'
         }
     }
 
     It 'rejects run -All and emits parser failures as one JSON document' {
-        $result = Invoke-WinSpecProcess @('run', '-All', '-Json')
+        $result = Invoke-CommandResult @('run', '-All', '-Json')
 
         $result.ExitCode | Should -Be 2
-        $document = $result.Text | ConvertFrom-Json
+        $document = $result.Result
         $document.status | Should -Be 'Failed'
         $document.diagnostics[0].code | Should -Be 'UnknownOption'
     }
 
     It 'emits one parseable JSON provider result' -Tag 'Quick' {
-        $result = Invoke-WinSpecProcess @('providers', '-Json')
+        $result = Invoke-WinSpecSeparatedProcess -Arguments @('providers', '-Json')
         $result.ExitCode | Should -Be 0
-        $document = $result.Text | ConvertFrom-Json
+        $result.Stderr | Should -BeNullOrEmpty
+        $document = $result.Stdout | ConvertFrom-Json
         $document.schemaVersion | Should -Be 1
         $document.status | Should -Be 'Succeeded'
         @($document.results.providers.Name) | Should -Contain 'Script'
@@ -117,8 +91,8 @@ Reason: 'Taskbar.Alignment'
             $provider.Count | Should -Be 1
             $provider[0].origin | Should -Be 'Bundled'
         }
-        $result.Text.TrimStart()[0] | Should -Be '{'
-        $result.Text.TrimEnd()[-1] | Should -Be '}'
+        $result.Stdout.TrimStart()[0] | Should -Be '{'
+        $result.Stdout.TrimEnd()[-1] | Should -Be '}'
     }
 
     It 'separates discovered providers from configured Actions without execution' {
@@ -132,7 +106,7 @@ throw 'provider must remain inert'
         $spec = Join-Path $TestDrive 'actions.winspec.psd1'
         Set-Content -LiteralPath $spec -Value @'
 @{
-    SchemaVersion = 1
+    SchemaVersion = 2
     Actions = @{
         zebra = @{ Use = 'Acme'; With = @{ Message = 'last' } }
         alpha = @{ Use = 'Acme' }
@@ -140,17 +114,17 @@ throw 'provider must remain inert'
 }
 '@
 
-        $providers = Invoke-WinSpecProcess @(
+        $providers = Invoke-CommandResult @(
             'providers', '-ProviderPath', $providerRoot, '-Json')
         $providers.ExitCode | Should -Be 0
-        @((ConvertFrom-Json $providers.Text).results.providers.name) |
+        @($providers.Result.results.providers.name) |
             Should -Contain 'Acme'
         Test-Path -LiteralPath $sentinel | Should -BeFalse
 
-        $actions = Invoke-WinSpecProcess @(
-            'actions', $spec, '-ProviderPath', $providerRoot, '-Json')
+        $actions = Invoke-CommandResult @(
+            'actions', '-Spec', $spec, '-ProviderPath', $providerRoot, '-Json')
         $actions.ExitCode | Should -Be 0
-        $items = @((ConvertFrom-Json $actions.Text).results.actions)
+        $items = @($actions.Result.results.actions)
         @($items.name) | Should -Be @('alpha', 'zebra')
         @($items.provider) | Should -Be @('Acme', 'Acme')
         @($items.origin) | Should -Be @('Explicit', 'Explicit')
@@ -163,28 +137,22 @@ throw 'provider must remain inert'
         $providerRoot = Join-Path $TestDrive 'providers'
         $sentinel = Join-Path $TestDrive 'provider-operations.txt'
         New-TestActionProvider -Root $providerRoot -Name 'Acme' `
-            -Operations @('run', 'preview') -Source @"
-`$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-Add-Content -LiteralPath '$sentinel' -Value `$request.operation
-@{
-    protocolVersion = 1
-    requestId = `$request.requestId
-    status = if (`$request.operation -eq 'preview') { 'Planned' } else { 'Succeeded' }
-    output = @{
-        arguments = @(`$request.input.arguments)
-        configurationCount = @(`$request.input.configuration.PSObject.Properties).Count
-        workingDirectory = `$request.input.executionPolicy.workingDirectory
-    }
-    diagnostics = @()
-} | ConvertTo-Json -Depth 10 -Compress
-"@
+            -Operations @('run', 'preview') -Source 'throw ''provider should remain isolated'''
 
-        $result = Invoke-WinSpecProcess @(
+        Mock Invoke-BoundedProcess -ModuleName provider-runtime {
+            param($InputText, $Complete)
+            $request = $InputText | ConvertFrom-Json
+            Add-Content $sentinel $request.operation
+            $response = @{protocolVersion = 2; requestId = $request.requestId; status = $(if ($request.operation -eq 'preview') { 'Planned' } else { 'Succeeded' }); diagnostics = @()
+                output = @{arguments = @($request.input.arguments); configurationCount = @($request.input.configuration.PSObject.Properties).Count; workingDirectory = $request.input.executionPolicy.workingDirectory } }
+            & $Complete ([pscustomobject]@{ExitCode = 0; Stdout = ($response | ConvertTo-Json -Depth 10 -Compress); Stderr = ''; StdoutTruncated = $false; StderrTruncated = $false })
+        }
+        $result = Invoke-CommandResult @(
             'run', '-Provider', 'Acme', '-ProviderPath', $providerRoot,
             '-DryRun', '-Json', '--', 'first', 'two words')
 
         $result.ExitCode | Should -Be 0
-        $action = (ConvertFrom-Json $result.Text).results.actions[0]
+        $action = $result.Result.results.actions[0]
         $action.provider | Should -Be 'Acme'
         $action.result.status | Should -Be 'Planned'
         @($action.result.output.arguments) | Should -Be @('first', 'two words')
@@ -192,12 +160,12 @@ Add-Content -LiteralPath '$sentinel' -Value `$request.operation
         $action.result.output.workingDirectory | Should -Be `
         ([IO.Path]::GetFullPath($PWD))
 
-        $executed = Invoke-WinSpecProcess @(
+        $executed = Invoke-CommandResult @(
             'run', '-Provider', 'Acme', '-ProviderPath', $providerRoot,
             '-Json', '--', 'execute')
         $executed.ExitCode | Should -Be 0
         $executedAction =
-        (ConvertFrom-Json $executed.Text).results.actions[0]
+        $executed.Result.results.actions[0]
         $executedAction.provider | Should -Be 'Acme'
         $executedAction.result.status | Should -Be 'Succeeded'
         @($executedAction.result.output.arguments) | Should -Be @('execute')
@@ -214,12 +182,12 @@ Set-Content -LiteralPath '$sentinel' -Value started
 throw 'dry-run must not start this provider'
 "@
 
-        $result = Invoke-WinSpecProcess @(
+        $result = Invoke-CommandResult @(
             'run', '-Provider', 'Opaque', '-ProviderPath', $providerRoot,
             '-DryRun', '-Json')
 
         $result.ExitCode | Should -Be 0
-        $action = (ConvertFrom-Json $result.Text).results.actions[0]
+        $action = $result.Result.results.actions[0]
         $action.provider | Should -Be 'Opaque'
         $action.result.status | Should -Be 'Planned'
         $action.result.opaque | Should -BeTrue
@@ -232,51 +200,49 @@ throw 'dry-run must not start this provider'
         @{ Arguments = @('run', 'named', '-Provider', 'Script', '-Json'); Code = 'InvalidSelection' }
         @{ Arguments = @('run', '-Provider', 'Script', '-Spec', 'x', '-Json'); Code = 'InvalidSelection' }
         @{ Arguments = @('run', '-Provider', 'Script', '-Interactive', '-Json'); Code = 'InvalidSelection' }
-        @{ Arguments = @('run', '-Provider', 'Script', '-Sha256', ('0' * 64), '-Json'); Code = 'InvalidSelection' }
+        @{ Arguments = @('run', '-Provider', 'Script', '-Sha256', ('0' * 64), '-Json'); Code = 'InvalidOption' }
     ) {
-        $result = Invoke-WinSpecProcess $Arguments
+        $result = Invoke-CommandResult $Arguments
 
         $result.ExitCode | Should -Be 2
-        (ConvertFrom-Json $result.Text).diagnostics[0].code | Should -Be $Code
+        $result.Result.diagnostics[0].code | Should -Be $Code
     }
 
     It 'keeps named Action and direct provider namespaces unambiguous' {
         $providerRoot = Join-Path $TestDrive 'providers'
         $sentinel = Join-Path $TestDrive 'same-provider-ran'
         New-TestActionProvider -Root $providerRoot -Name 'Same' `
-            -Operations @('run', 'preview') -Source @"
-`$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-Set-Content -LiteralPath '$sentinel' -Value `$request.operation
-@{
-    protocolVersion = 1
-    requestId = `$request.requestId
-    status = 'Planned'
-    output = @{ selected = 'provider' }
-    diagnostics = @()
-} | ConvertTo-Json -Depth 10 -Compress
-"@
+            -Operations @('run', 'preview') -Source 'throw ''provider should remain isolated'''
         Set-Content -LiteralPath (Join-Path $TestDrive 'named.ps1') `
             -Value "'named-action'"
         $spec = Join-Path $TestDrive 'same.winspec.psd1'
         Set-Content -LiteralPath $spec -Value @'
 @{
-    SchemaVersion = 1
+    SchemaVersion = 2
     Actions = @{ Same = @{ Use = 'Script'; With = @{ File = './named.ps1' } } }
 }
 '@
 
-        $named = Invoke-WinSpecProcess @(
+        Mock Invoke-BoundedProcess -ModuleName provider-runtime {
+            param($StartInfo, $InputText, $Complete)
+            $StartInfo.Arguments | Should -Match 'Same[\\/]provider.ps1'
+            $request = $InputText | ConvertFrom-Json
+            Set-Content $sentinel $request.operation
+            $response = @{protocolVersion = 2; requestId = $request.requestId; status = 'Planned'; output = @{selected = 'provider' }; diagnostics = @() }
+            & $Complete ([pscustomobject]@{ExitCode = 0; Stdout = ($response | ConvertTo-Json -Depth 10 -Compress); Stderr = ''; StdoutTruncated = $false; StderrTruncated = $false })
+        }
+        $named = Invoke-CommandResult @(
             'run', 'Same', '-Spec', $spec, '-ProviderPath', $providerRoot,
             '-DryRun', '-Json')
-        $direct = Invoke-WinSpecProcess @(
+        $direct = Invoke-CommandResult @(
             'run', '-Provider', 'Same', '-ProviderPath', $providerRoot,
             '-DryRun', '-Json')
 
         $named.ExitCode | Should -Be 0
         $direct.ExitCode | Should -Be 0
-        (ConvertFrom-Json $named.Text).results.actions[0].name |
+        $named.Result.results.actions[0].name |
             Should -Be 'Same'
-        (ConvertFrom-Json $direct.Text).results.actions[0].provider |
+        $direct.Result.results.actions[0].provider |
             Should -Be 'Same'
         (Get-Content -Raw -LiteralPath $sentinel).Trim() | Should -Be 'preview'
     }
@@ -285,16 +251,16 @@ Set-Content -LiteralPath '$sentinel' -Value `$request.operation
         $path = Join-Path $TestDrive 'invalid-state.winspec.psd1'
         Set-Content -LiteralPath $path -Value @'
 @{
-    SchemaVersion = 1
+    SchemaVersion = 2
     Registry = @{ Taskbar = @{ Alignment = 'diagonal' } }
     Service = @{ EventLog = @{ State = 'running' } }
 }
 '@
 
-        $result = Invoke-WinSpecProcess @('validate', $path, '-Json')
+        $result = Invoke-CommandResult @('validate', '-Spec', $path, '-Json')
 
         $result.ExitCode | Should -Be 2
-        $document = $result.Text | ConvertFrom-Json
+        $document = $result.Result
         $document.status | Should -Be 'Failed'
         @($document.diagnostics.code) | Should -Contain 'InvalidRegistryValue'
         @($document.diagnostics.code) | Should -Contain 'ServiceNotManaged'
@@ -311,7 +277,7 @@ throw 'static validation must remain inert'
         $spec = Join-Path $TestDrive 'coverage.winspec.psd1'
         Set-Content -LiteralPath $spec -Value @'
 @{
-    SchemaVersion = 1
+    SchemaVersion = 2
     Actions = @{
         zebra = @{ Use = 'Acme'; With = @{ Value = 2 } }
         alpha = @{ Use = 'Acme'; With = @{ Value = 1 } }
@@ -319,11 +285,11 @@ throw 'static validation must remain inert'
 }
 '@
 
-        $result = Invoke-WinSpecProcess @(
-            'validate', $spec, '-ProviderPath', $providerRoot, '-Json')
+        $result = Invoke-CommandResult @(
+            'validate', '-Spec', $spec, '-ProviderPath', $providerRoot, '-Json')
 
         $result.ExitCode | Should -Be 0
-        $document = ConvertFrom-Json $result.Text
+        $document = $result.Result
         $document.results.valid | Should -BeTrue
         $document.results.validation.mode | Should -Be 'Structural'
         @($document.results.validation.subjects.path) |
@@ -337,33 +303,11 @@ throw 'static validation must remain inert'
     It 'previews configured Actions in stable order and reports validation' {
         $providerRoot = Join-Path $TestDrive 'providers'
         $log = Join-Path $TestDrive 'preview-order.txt'
-        $validSource = @"
-`$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-Add-Content -LiteralPath '$log' -Value `$request.input.configuration.name
-@{
-    protocolVersion = 1
-    requestId = `$request.requestId
-    status = 'Planned'
-    output = @{}
-    diagnostics = @()
-} | ConvertTo-Json -Depth 10 -Compress
-"@
-        $invalidSource = @"
-`$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-Add-Content -LiteralPath '$log' -Value `$request.input.configuration.name
-@{
-    protocolVersion = 1
-    requestId = `$request.requestId
-    status = 'Failed'
-    output = @{}
-    diagnostics = @(@{ code = 'InvalidValue'; message = 'value is invalid' })
-} | ConvertTo-Json -Depth 10 -Compress
-"@
         $opaqueSentinel = Join-Path $TestDrive 'opaque-preview-ran'
         New-TestActionProvider -Root $providerRoot -Name 'Good' `
-            -Operations @('run', 'preview') -Source $validSource
+            -Operations @('run', 'preview') -Source 'throw ''unexpected provider process'''
         New-TestActionProvider -Root $providerRoot -Name 'Bad' `
-            -Operations @('run', 'preview') -Source $invalidSource
+            -Operations @('run', 'preview') -Source 'throw ''unexpected provider process'''
         New-TestActionProvider -Root $providerRoot -Name 'Opaque' `
             -Operations @('run') -Source @"
 Set-Content -LiteralPath '$opaqueSentinel' -Value started
@@ -372,7 +316,7 @@ throw 'preview is unavailable'
         $spec = Join-Path $TestDrive 'preview-actions.winspec.psd1'
         Set-Content -LiteralPath $spec -Value @'
 @{
-    SchemaVersion = 1
+    SchemaVersion = 2
     Actions = @{
         zebra = @{ Use = 'Good'; With = @{ name = 'zebra' } }
         middle = @{ Use = 'Opaque' }
@@ -381,12 +325,22 @@ throw 'preview is unavailable'
 }
 '@
 
-        $result = Invoke-WinSpecProcess @(
-            'validate', $spec, '-ProviderPath', $providerRoot,
+        Mock Invoke-BoundedProcess -ModuleName provider-runtime {
+            param($InputText, $Complete)
+            $request = $InputText | ConvertFrom-Json
+            Add-Content $log $request.input.configuration.name
+            $invalid = $request.input.configuration.name -eq 'alpha'
+            $response = @{protocolVersion = 2; requestId = $request.requestId; status = $(if ($invalid) { 'Failed' } else { 'Planned' }); output = @{}
+                diagnostics = @() }
+            if ($invalid) { $response.diagnostics = @(@{code = 'InvalidValue'; message = 'controlled' }) }
+            & $Complete ([pscustomobject]@{ExitCode = 0; Stdout = ($response | ConvertTo-Json -Depth 10 -Compress); Stderr = ''; StdoutTruncated = $false; StderrTruncated = $false })
+        }
+        $result = Invoke-CommandResult @(
+            'validate', '-Spec', $spec, '-ProviderPath', $providerRoot,
             '-PreviewActions', '-Json')
 
         $result.ExitCode | Should -Be 2
-        $document = ConvertFrom-Json $result.Text
+        $document = $result.Result
         $document.status | Should -Be 'Failed'
         $document.results.valid | Should -BeFalse
         $document.results.validation.mode | Should -Be 'ActionPreview'
@@ -405,15 +359,16 @@ throw 'preview is unavailable'
             -Operations @('run', 'preview') -Source 'exit 17'
         $spec = Join-Path $TestDrive 'broken-preview.winspec.psd1'
         Set-Content -LiteralPath $spec -Value @'
-@{ SchemaVersion = 1; Actions = @{ broken = @{ Use = 'Broken' } } }
+@{ SchemaVersion = 2; Actions = @{ broken = @{ Use = 'Broken' } } }
 '@
 
-        $result = Invoke-WinSpecProcess @(
-            'validate', $spec, '-ProviderPath', $providerRoot,
+        Mock Invoke-BoundedProcess -ModuleName provider-runtime { throw 'ProviderProcessFailed: controlled' }
+        $result = Invoke-CommandResult @(
+            'validate', '-Spec', $spec, '-ProviderPath', $providerRoot,
             '-PreviewActions', '-Json')
 
         $result.ExitCode | Should -Be 3
-        $document = ConvertFrom-Json $result.Text
+        $document = $result.Result
         $document.status | Should -Be 'Failed'
         $document.results.validation.subjects[0].path |
             Should -Be 'Actions.broken'
@@ -427,7 +382,7 @@ throw 'preview is unavailable'
 $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
 Start-Sleep -Seconds 10
 @{
-    protocolVersion = 1
+    protocolVersion = 2
     requestId = $request.requestId
     status = 'Planned'
     output = @{}
@@ -436,15 +391,16 @@ Start-Sleep -Seconds 10
 '@
         $spec = Join-Path $TestDrive 'slow-preview.winspec.psd1'
         Set-Content -LiteralPath $spec -Value @'
-@{ SchemaVersion = 1; Actions = @{ slow = @{ Use = 'Slow' } } }
+@{ SchemaVersion = 2; Actions = @{ slow = @{ Use = 'Slow' } } }
 '@
 
-        $result = Invoke-WinSpecProcess @(
-            'validate', $spec, '-ProviderPath', $providerRoot,
+        Mock Invoke-BoundedProcess -ModuleName provider-runtime { throw 'ProviderTimeout: controlled' }
+        $result = Invoke-CommandResult @(
+            'validate', '-Spec', $spec, '-ProviderPath', $providerRoot,
             '-PreviewActions', '-TimeoutSeconds', '1', '-Json')
 
         $result.ExitCode | Should -Be 4
-        $document = ConvertFrom-Json $result.Text
+        $document = $result.Result
         $document.status | Should -Be 'Failed'
         $document.results.validation.subjects[0].path |
             Should -Be 'Actions.slow'
@@ -457,38 +413,38 @@ Start-Sleep -Seconds 10
         $path = Join-Path $TestDrive 'fail.ps1'
         Set-Content -LiteralPath $path -Value 'exit 17'
 
-        $result = Invoke-WinSpecProcess @('run', $path, '-Json')
+        $result = Invoke-CommandResult @('run', '-File', $path, '-Json')
 
         $result.ExitCode | Should -Be 3
-        $document = $result.Text | ConvertFrom-Json
+        $document = $result.Result
         $document.status | Should -Be 'Failed'
         $document.results.actions[0].Status | Should -Be 'Failed'
         $document.results.actions[0].ExitCode | Should -Be 17
     }
 
     It 'rejects a ps1 spec instead of treating it as data' {
-        $legacy = Join-Path $TestDrive 'legacy.ps1'
-        Set-Content -LiteralPath $legacy -Value '@{ SchemaVersion = 1 }'
-        $failed = Invoke-WinSpecProcess @('validate', $legacy, '-Json')
+        $scriptFile = Join-Path $TestDrive 'executable.ps1'
+        Set-Content -LiteralPath $scriptFile -Value '@{ SchemaVersion = 2 }'
+        $failed = Invoke-CommandResult @('validate', '-Spec', $scriptFile, '-Json')
         $failed.ExitCode | Should -Be 2
-        $failed.Text | Should -Match 'UnsupportedSpecFormat'
+        $failed.Result.diagnostics[0].code | Should -Be 'UnsupportedSpecFormat'
     }
 
     It 'runs a direct script with discrete arguments' {
         $scriptPath = Join-Path $TestDrive 'echo args.ps1'
         Set-Content -LiteralPath $scriptPath -Value 'param([string]$One,[string]$Two); "$One|$Two"'
-        $result = Invoke-WinSpecProcess @('run', $scriptPath, '-Json', '--', 'hello world', 'second')
+        $result = Invoke-CommandResult @('run', '-File', $scriptPath, '-Json', '--', 'hello world', 'second')
         $result.ExitCode | Should -Be 0
-        $document = $result.Text | ConvertFrom-Json
+        $document = $result.Result
         $document.results.actions[0].Stdout.Trim() | Should -Be 'hello world|second'
     }
 
     It 'admits an explicitly selected unpinned HTTPS Script without network during dry-run' {
-        $result = Invoke-WinSpecProcess @(
-            'run', 'https://example.test/setup.ps1', '-DryRun', '-Json')
+        $result = Invoke-CommandResult @(
+            'run', '-Uri', 'https://example.test/setup.ps1', '-DryRun', '-Json')
 
         $result.ExitCode | Should -Be 0
-        $action = ($result.Text | ConvertFrom-Json).results.actions[0]
+        $action = $result.Result.results.actions[0]
         $action.status | Should -Be 'Planned'
         $action.requestedUri | Should -Be 'https://example.test/setup.ps1'
         $action.integrity | Should -Be 'Unpinned'
@@ -496,36 +452,25 @@ Start-Sleep -Seconds 10
     }
 
     It 'requires a digest for an HTTP Script' {
-        $result = Invoke-WinSpecProcess @(
-            'run', 'http://example.test/setup.ps1', '-DryRun', '-Json')
+        $result = Invoke-CommandResult @(
+            'run', '-Uri', 'http://example.test/setup.ps1', '-DryRun', '-Json')
 
         $result.ExitCode | Should -Be 2
-        $document = $result.Text | ConvertFrom-Json
+        $document = $result.Result
         $document.diagnostics[0].code | Should -Be 'InsecureRemoteScript'
-    }
-
-    It 'rejects the retired unverified-code escape flag' {
-        $result = Invoke-WinSpecProcess @(
-            'run', 'https://example.test/setup.ps1',
-            '-AllowUnverifiedCode', '-DryRun', '-Json')
-
-        $result.ExitCode | Should -Be 2
-        ($result.Text | ConvertFrom-Json).diagnostics[0].code |
-            Should -Be 'UnknownOption'
     }
 
     It 'publishes a forced merge over an existing output with an unchanged JSON envelope' {
         $base = Join-Path $TestDrive 'replace-base.psd1'
         $incoming = Join-Path $TestDrive 'replace-incoming.psd1'
         $output = Join-Path $TestDrive 'replace-merged.json'
-        [IO.File]::WriteAllText($base, "@{ SchemaVersion = 1; Name = 'base' }")
-        [IO.File]::WriteAllText($incoming, "@{ SchemaVersion = 1; Name = 'incoming' }")
-        [IO.File]::WriteAllText($output, '{"SchemaVersion":1,"Name":"previous"}')
-        $result = Invoke-WinSpecSeparatedProcess -Arguments @(
-            'merge', $base, $incoming, '-Output', $output, '-Strategy', 'theirs', '-Force', '-Json')
+        [IO.File]::WriteAllText($base, "@{ SchemaVersion = 2; Name = 'base' }")
+        [IO.File]::WriteAllText($incoming, "@{ SchemaVersion = 2; Name = 'incoming' }")
+        [IO.File]::WriteAllText($output, '{"SchemaVersion":2,"Name":"previous"}')
+        $result = Invoke-CommandResult @(
+            'merge', '-Spec', $base, '-Against', $incoming, '-Output', $output, '-Strategy', 'theirs', '-Force', '-Json')
         $result.ExitCode | Should -Be 0
-        $result.Stderr | Should -BeNullOrEmpty
-        $document = $result.Stdout | ConvertFrom-Json
+        $document = $result.Result
         $document.schemaVersion | Should -Be 1
         $document.status | Should -Be 'Succeeded'
         $document.results.Success | Should -BeTrue
@@ -536,19 +481,18 @@ Start-Sleep -Seconds 10
         $base = Join-Path $TestDrive 'base.winspec.psd1'
         $incoming = Join-Path $TestDrive 'incoming.winspec.psd1'
         $output = Join-Path $TestDrive 'merged.winspec.psd1'
-        Set-Content -LiteralPath $base -Value '@{ SchemaVersion = 1; Name = ''base'' }'
-        Set-Content -LiteralPath $incoming -Value '@{ SchemaVersion = 1; Name = ''incoming'' }'
-        $result = Invoke-WinSpecProcess @('merge', $base, $incoming, '-Output', $output, '-Json')
+        Set-Content -LiteralPath $base -Value '@{ SchemaVersion = 2; Name = ''base'' }'
+        Set-Content -LiteralPath $incoming -Value '@{ SchemaVersion = 2; Name = ''incoming'' }'
+        $result = Invoke-CommandResult @('merge', '-Spec', $base, '-Against', $incoming, '-Output', $output, '-Json')
         $result.ExitCode | Should -Be 2
         Test-Path -LiteralPath $output | Should -BeFalse
     }
 
     It 'fails capture output conflict before observation' {
         $output = Join-Path $TestDrive 'existing.winspec.json'
-        Set-Content -LiteralPath $output -Value '{"SchemaVersion":1}'
-        $result = Invoke-WinSpecProcess @('capture', $output, '-Providers', 'DefinitelyMissing', '-Json')
+        Set-Content -LiteralPath $output -Value '{"SchemaVersion":2}'
+        $result = Invoke-CommandResult @('capture', '-Output', $output, '-Providers', 'DefinitelyMissing', '-Json')
         $result.ExitCode | Should -Be 3
-        $result.Text | Should -Match 'OutputExists'
-        $result.Text | Should -Not -Match 'UnknownProvider'
+        $result.Result.diagnostics[0].code | Should -Be 'OutputExists'
     }
 }

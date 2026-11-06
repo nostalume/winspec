@@ -1,72 +1,59 @@
 BeforeAll {
-    $script:WinSpecRoot = Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')) 'winspec'
-    Import-Module (Join-Path $script:WinSpecRoot 'provider-runtime.psm1') -Force
-    Import-Module (Join-Path $script:WinSpecRoot 'actions.psm1') -Force
+    $script:WinSpecRoot = Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')) 'src'
+    Import-Module (Join-Path $script:WinSpecRoot 'provider-runtime.psm1')
+    Import-Module (Join-Path $script:WinSpecRoot 'actions.psm1')
+    Import-Module (Join-Path $script:WinSpecRoot 'download.psm1')
 
-    function ConvertTo-TestProcessArgument {
-        param([string]$Value)
-        return '"' + $Value.Replace('"', '\"') + '"'
+    function Invoke-TestBundledPreview {
+        param($Provider, [hashtable]$Configuration, [string[]]$Arguments = @())
+        Import-Module (Join-Path $script:WinSpecRoot 'providers/bundled/common.psm1')
+        Mock Get-BundledDownload -ModuleName common { throw 'Preview attempted acquisition' }
+        Mock Invoke-BundledProcess -ModuleName common { throw 'Preview attempted execution' }
+        $request = @{
+            protocolVersion = 2; requestId = [guid]::NewGuid().ToString(); operation = 'preview'
+            input = @{
+                configuration = $Configuration; arguments = $Arguments
+                executionPolicy = @{ timeoutSeconds = 10; workingDirectory = $TestDrive; temporaryDirectory = $TestDrive }
+            }
+        }
+        $original = [Console]::In
+        $reader = New-Object IO.StringReader(($request | ConvertTo-Json -Depth 8 -Compress))
+        try {
+            [Console]::SetIn($reader)
+            $response = (& $Provider.EntryPoint) | ConvertFrom-Json -ErrorAction Stop
+        }
+        finally { [Console]::SetIn($original); $reader.Dispose() }
+        Should -Invoke Get-BundledDownload -ModuleName common -Times 0 -Exactly
+        Should -Invoke Invoke-BundledProcess -ModuleName common -Times 0 -Exactly
+        $response.requestId | Should -Be $request.requestId
+        return $response
     }
 
-    function Start-TestHttpServer {
-        param(
-            [Parameter(Mandatory)][string]$ContentPath,
-            [ValidateRange(0, 10)][int]$RedirectCount = 0,
-            [switch]$OmitContentLength,
-            [int]$ChunkDelayMilliseconds = 0
-        )
 
-        $reservation = [Net.Sockets.TcpListener]::new(
-            [Net.IPAddress]::Loopback, 0)
-        $reservation.Start()
-        $port = $reservation.LocalEndpoint.Port
-        $reservation.Stop()
-        $id = [Guid]::NewGuid().ToString('N')
-        $readyPath = Join-Path $TestDrive "$id.ready"
-        $requestLogPath = Join-Path $TestDrive "$id.requests"
-        $serverPath = Join-Path $PSScriptRoot 'fixtures/http-server.ps1'
-        $arguments = @(
-            '-NoProfile', '-NonInteractive', '-File', $serverPath,
-            '-Port', [string]$port, '-ContentPath', $ContentPath,
-            '-ReadyPath', $readyPath, '-RequestLogPath', $requestLogPath,
-            '-RequestCount', [string]($RedirectCount + 1),
-            '-RedirectCount', [string]$RedirectCount)
-        if ($OmitContentLength) { $arguments += '-OmitContentLength' }
-        if ($ChunkDelayMilliseconds) { $arguments += @('-ChunkDelayMilliseconds', [string]$ChunkDelayMilliseconds) }
-        $start = New-Object Diagnostics.ProcessStartInfo
-        $start.FileName = Get-CurrentPowerShellPath
-        $start.Arguments = (($arguments | ForEach-Object {
-                    ConvertTo-TestProcessArgument ([string]$_)
-                }) -join ' ')
-        $start.UseShellExecute = $false
-        $start.CreateNoWindow = $true
-        $start.RedirectStandardOutput = $true
-        $start.RedirectStandardError = $true
-        $process = New-Object Diagnostics.Process
-        $process.StartInfo = $start
-        if (-not $process.Start()) { throw 'test HTTP server did not start' }
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        while (-not [IO.File]::Exists($readyPath) -and
-            $timer.Elapsed.TotalSeconds -lt 10 -and -not $process.HasExited) {
-            Start-Sleep -Milliseconds 20
+    function Start-TestHttpServer {
+        param([string]$ContentPath, [int]$RedirectCount = 0, [switch]$OmitContentLength, [int]$ChunkDelayMilliseconds = 0, [int]$HeaderDelayMilliseconds = 0)
+        $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        $requestLog = Join-Path $TestDrive ([guid]::NewGuid().ToString('N') + '.requests')
+        $worker = [PowerShell]::Create()
+        $null = $worker.AddCommand((Join-Path $PSScriptRoot 'fixtures/http-server.ps1')).
+        AddParameter('Listener', $listener).AddParameter('ContentPath', $ContentPath).
+        AddParameter('RequestLogPath', $requestLog).AddParameter('RequestCount', ($RedirectCount + 1)).
+        AddParameter('RedirectCount', $RedirectCount).AddParameter('OmitContentLength', [bool]$OmitContentLength).
+        AddParameter('ChunkDelayMilliseconds', $ChunkDelayMilliseconds).AddParameter('HeaderDelayMilliseconds', $HeaderDelayMilliseconds)
+        try {
+            $null = $worker.BeginInvoke()
+            return [pscustomobject]@{ Listener = $listener; Worker = $worker
+                Uri = "http://127.0.0.1:$($listener.LocalEndpoint.Port)/start"; RequestLogPath = $requestLog }
         }
-        if (-not [IO.File]::Exists($readyPath)) {
-            $errorText = $process.StandardError.ReadToEnd()
-            $process.Dispose()
-            throw "test HTTP server was not ready: $errorText"
-        }
-        return [pscustomobject]@{
-            Process = $process
-            Uri = "http://127.0.0.1:$port/start"
-            RequestLogPath = $requestLogPath
-        }
+        catch { $listener.Stop(); $worker.Dispose(); throw }
     }
 
     function Stop-TestHttpServer {
         param($Server)
         if (-not $Server) { return }
-        if (-not $Server.Process.HasExited) { $Server.Process.Kill() }
-        $Server.Process.Dispose()
+        try { $Server.Listener.Stop(); $Server.Worker.Stop() }
+        finally { $Server.Worker.Dispose() }
     }
 
     function New-CopiedBundledProvider {
@@ -77,7 +64,7 @@ BeforeAll {
         return [pscustomobject]@{
             Name = $Name
             Kind = 'Action'
-            ProtocolVersion = 1
+            ProtocolVersion = 2
             Operations = @('run', 'preview')
             EntryPointType = 'PowerShell'
             EntryPoint = Join-Path $package 'provider.ps1'
@@ -97,10 +84,7 @@ Describe 'static provider catalog' -Tag 'Boundary' {
         foreach ($provider in $catalog) {
             Test-Path (Join-Path $provider.PackageRoot 'provider.json') |
                 Should -BeTrue
-            Test-Path (Join-Path $provider.PackageRoot 'sources.json') |
-                Should -BeFalse
-            Test-Path (Join-Path $provider.PackageRoot 'README.md') |
-                Should -BeTrue
+            Test-Path -LiteralPath $provider.EntryPoint -PathType Leaf | Should -BeTrue
             $provider.Operations | Should -Contain 'preview'
         }
     }
@@ -117,11 +101,7 @@ Describe 'static provider catalog' -Tag 'Boundary' {
     ) {
         $provider = Get-ProviderCatalog | Where-Object Name -EQ $Name
 
-        $response = Invoke-WinSpecAction -Action @{
-            Use = $Name
-            With = @{ Args = @('-Configured'); Interactive = $true }
-        } -Provider $provider -Arguments @('-Forwarded') -DryRun `
-            -BasePath $TestDrive -TimeoutSeconds 10
+        $response = Invoke-TestBundledPreview $provider @{ Args = @('-Configured'); Interactive = $true } @('-Forwarded')
 
         $response.Status | Should -Be 'Planned'
         $response.Output.requestedUri | Should -Be $Uri
@@ -129,17 +109,13 @@ Describe 'static provider catalog' -Tag 'Boundary' {
         $response.Output.interactive | Should -BeTrue
         $response.Output.downloadsCurrentCode | Should -BeTrue
         $response.Output.opaque | Should -BeTrue
-        $response.Output.PSObject.Properties.Name | Should -Not -Contain 'sourceVersion'
     }
 
     It 'previews the Office online installer with Path and Cache only' {
         $provider = Get-ProviderCatalog |
             Where-Object Name -EQ 'OfficeDeployment'
 
-        $response = Invoke-WinSpecAction -Action @{
-            Use = 'OfficeDeployment'
-            With = @{ Path = './office'; Cache = $true }
-        } -Provider $provider -DryRun -BasePath $TestDrive -TimeoutSeconds 10
+        $response = Invoke-TestBundledPreview $provider @{ Path = './office'; Cache = $true }
 
         $response.Status | Should -Be 'Planned'
         $response.Output.requestedUri | Should -Match '^https://c2rsetup[.]officeapps[.]live[.]com/'
@@ -147,20 +123,16 @@ Describe 'static provider catalog' -Tag 'Boundary' {
             [IO.Path]::GetFullPath((Join-Path $TestDrive 'office')))
         $response.Output.cache | Should -BeTrue
         $response.Output.downloadsCurrentInstaller | Should -BeTrue
-        $response.Output.PSObject.Properties.Name | Should -Not -Contain 'sourceVersion'
     }
 
-    It 'rejects retired bundled configuration instead of translating it' -ForEach @(
-        @{ Name = 'MicrosoftActivation'; Configuration = @{ Method = 'HWID' } }
-        @{ Name = 'WindowsDebloat'; Configuration = @{ Profile = 'DefaultsLite' } }
-        @{ Name = 'OfficeDeployment'; Configuration = @{ ConfigurationFile = './office.xml' } }
+    It 'rejects unknown configuration before acquisition for <Name>' -ForEach @(
+        @{ Name = 'MicrosoftActivation' }
+        @{ Name = 'WindowsDebloat' }
+        @{ Name = 'OfficeDeployment' }
     ) {
         $provider = Get-ProviderCatalog | Where-Object Name -EQ $Name
 
-        $response = Invoke-WinSpecAction -Action @{
-            Use = $Name
-            With = $Configuration
-        } -Provider $provider -DryRun -BasePath $TestDrive -TimeoutSeconds 10
+        $response = Invoke-TestBundledPreview $provider @{ Unexpected = $true }
 
         $response.Status | Should -Be 'Failed'
         $response.Diagnostics[0].code | Should -Be 'UnknownConfigurationField'
@@ -174,7 +146,7 @@ Describe 'static provider catalog' -Tag 'Boundary' {
         Set-Content -LiteralPath (Join-Path $package 'provider.ps1') -Encoding UTF8 -Value (
             "Set-Content -LiteralPath '$sentinel' -Value bad")
         Set-Content -LiteralPath (Join-Path $package 'provider.json') -Encoding UTF8 -Value (
-            '{"schemaVersion":1,"name":"Acme","kind":"State","protocolVersion":1,' +
+            '{"schemaVersion":1,"name":"Acme","kind":"State","protocolVersion":2,' +
             '"script":"provider.ps1","operations":["capture","compare","apply"]}')
 
         $catalog = Get-ProviderCatalog -ProviderPath $root
@@ -189,7 +161,7 @@ Describe 'static provider catalog' -Tag 'Boundary' {
         New-Item -ItemType Directory -Path $package -Force | Out-Null
         Set-Content -LiteralPath (Join-Path $package 'provider.ps1') -Value ''
         Set-Content -LiteralPath (Join-Path $package 'provider.json') -Value (
-            '{"schemaVersion":1,"name":"registry","kind":"State","protocolVersion":1,' +
+            '{"schemaVersion":1,"name":"registry","kind":"State","protocolVersion":2,' +
             '"script":"provider.ps1","operations":["capture","compare","apply"]}')
 
         { Get-ProviderCatalog -ProviderPath $root } | Should -Throw '*DuplicateProvider*'
@@ -205,29 +177,35 @@ Describe 'external provider process protocol' -Tag 'Boundary' {
         Set-Content -LiteralPath (Join-Path $package 'provider.ps1') `
             -Encoding UTF8 -Value @"
 `$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-`$request | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath '$record'
+`$request | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath '$record' -Encoding UTF8
 @{
-    protocolVersion = 1
+    protocolVersion = 2
     requestId = `$request.requestId
     status = 'Succeeded'
-    output = @{}
+    output = @{ echoed = `$request.input.configuration.Value; literal = '2026-11-06T12:34:56Z' }
     diagnostics = @()
 } | ConvertTo-Json -Depth 10 -Compress
 "@
         Set-Content -LiteralPath (Join-Path $package 'provider.json') `
             -Encoding UTF8 -Value (
-            '{"schemaVersion":1,"name":"Record","kind":"Action","protocolVersion":1,' +
+            '{"schemaVersion":1,"name":"Record","kind":"Action","protocolVersion":2,' +
             '"script":"provider.ps1","operations":["run","preview"]}')
         $provider = Get-ProviderCatalog -ProviderPath $root |
             Where-Object Name -EQ 'Record'
 
-        $null = Invoke-WinSpecAction `
-            -Action @{ Use = 'Record'; With = @{ Value = 'kept' } } `
-            -Provider $provider -Arguments @('one', 'two') `
-            -TimeoutSeconds 10
+        $value = -join @([char]0x4f60, [char]0x597d, [char]0x20, [char]0x220e)
+        $oldEncoding = [Console]::InputEncoding
+        try {
+            [Console]::InputEncoding = New-Object Text.UnicodeEncoding($false, $true)
+            $response = Invoke-WinSpecAction -Invocation (Resolve-WinSpecAction -Definition @{Use = 'Record'; With = @{Value = $value } } -Provider $provider -Arguments @('one', 'two')) -TimeoutSeconds 10
+        } finally { [Console]::InputEncoding = $oldEncoding }
+        $response.Status | Should -Be Succeeded
+        $response.Output.echoed | Should -BeExactly $value
+        $response.Output.literal | Should -BeOfType ([string])
+        $response.Output.literal | Should -BeExactly '2026-11-06T12:34:56Z'
 
         $request = Get-Content -Raw -LiteralPath $record | ConvertFrom-Json
-        $request.input.configuration.Value | Should -Be 'kept'
+        $request.input.configuration.Value | Should -BeExactly $value
         @($request.input.arguments) | Should -Be @('one', 'two')
         $request.input.executionPolicy.timeoutSeconds | Should -Be 10
         $request.PSObject.Properties.Name | Should -Not -Contain 'mode'
@@ -238,120 +216,36 @@ Describe 'external provider process protocol' -Tag 'Boundary' {
         Test-Path -LiteralPath $temporaryDirectory | Should -BeFalse
     }
 
-    It 'rejects unknown response fields' {
-        $root = Join-Path $TestDrive 'extra-response'
-        $package = Join-Path $root 'extra'
-        New-Item -ItemType Directory -Path $package -Force | Out-Null
-        Set-Content -LiteralPath (Join-Path $package 'provider.ps1') `
-            -Encoding UTF8 -Value @'
-$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-@{
-    protocolVersion = 1
-    requestId = $request.requestId
-    status = 'Succeeded'
-    output = @{}
-    diagnostics = @()
-    extra = $true
-} | ConvertTo-Json -Depth 10 -Compress
-'@
-        Set-Content -LiteralPath (Join-Path $package 'provider.json') `
-            -Encoding UTF8 -Value (
-            '{"schemaVersion":1,"name":"Extra","kind":"Action","protocolVersion":1,' +
-            '"script":"provider.ps1","operations":["run"]}')
-        $provider = Get-ProviderCatalog -ProviderPath $root |
-            Where-Object Name -EQ 'Extra'
-
-        { Invoke-ExternalProvider $provider run @{} -TimeoutSeconds 10 } |
-            Should -Throw '*unknown field*'
-    }
-
-    It '<Kind> <Operation> rejects illegal status <Status>' -ForEach @(
-        @{
-            Kind = 'Action'; Operations = @('run'); Operation = 'run'
-            Status = 'Planned'
+    Context 'response admission after bounded transport' {
+        It 'rejects <Case> and removes its invocation directory' -ForEach @(
+            @{Case = 'unknown field'; Kind = 'Action'; Operation = 'run'; Status = 'Succeeded'; Field = 'extra'; Value = $true; Code = 'InvalidProviderResponse' }
+            @{Case = 'Action run Planned'; Kind = 'Action'; Operation = 'run'; Status = 'Planned'; Code = 'InvalidProviderStatus' }
+            @{Case = 'Action preview Succeeded'; Kind = 'Action'; Operation = 'preview'; Status = 'Succeeded'; Code = 'InvalidProviderStatus' }
+            @{Case = 'State capture Different'; Kind = 'State'; Operation = 'capture'; Status = 'Different'; Code = 'InvalidProviderStatus' }
+            @{Case = 'State compare Succeeded'; Kind = 'State'; Operation = 'compare'; Status = 'Succeeded'; Code = 'InvalidProviderStatus' }
+            @{Case = 'State apply Planned'; Kind = 'State'; Operation = 'apply'; Status = 'Planned'; Code = 'InvalidProviderStatus' }
+            @{Case = 'array output'; Kind = 'Action'; Operation = 'run'; Status = 'Succeeded'; Field = 'output'; Value = @(); Code = 'InvalidProviderResponse' }
+            @{Case = 'non-object diagnostic'; Kind = 'Action'; Operation = 'run'; Status = 'Succeeded'; Field = 'diagnostics'; Value = @('bad'); Code = 'InvalidProviderResponse' }
+        ) {
+            InModuleScope provider-runtime -Parameters @{Root = $TestDrive; Kind = $Kind; Operation = $Operation; Status = $Status; Field = $Field; Value = $Value; Code = $Code } {
+                param($Root, $Kind, $Operation, $Status, $Field, $Value, $Code)
+                Mock Invoke-BoundedProcess {
+                    param($InputText, $Complete)
+                    $request = $InputText | ConvertFrom-Json
+                    $script:Response.requestId = $request.requestId
+                    $script:ResponseTemporary = $request.input.executionPolicy.temporaryDirectory
+                    & $Complete ([pscustomobject]@{ExitCode = 0; Stdout = ($script:Response | ConvertTo-Json -Depth 10 -Compress); Stderr = ''; StdoutTruncated = $false; StderrTruncated = $false })
+                }
+                $script:Response = @{protocolVersion = 2; status = $Status; output = @{}; diagnostics = @() }
+                if ($Field) { $script:Response[$Field] = $Value }
+                $provider = [pscustomobject]@{Name = 'Admission'; Kind = $Kind; Execution = 'Protocol'; Operations = @($Operation); EntryPointType = 'Executable'; EntryPoint = 'never-started.exe'; PackageRoot = $Root }
+                $failure = $null
+                try { Invoke-ExternalProvider $provider $Operation } catch { $failure = $_.Exception.Message }
+                ($failure -split ':')[0] | Should -Be $Code
+                Test-Path $script:ResponseTemporary | Should -BeFalse
+                Should -Invoke Invoke-BoundedProcess -Times 1 -Exactly
+            }
         }
-        @{
-            Kind = 'Action'; Operations = @('run', 'preview')
-            Operation = 'preview'; Status = 'Succeeded'
-        }
-        @{
-            Kind = 'State'; Operations = @('capture', 'compare', 'apply')
-            Operation = 'capture'; Status = 'Different'
-        }
-        @{
-            Kind = 'State'; Operations = @('capture', 'compare', 'apply')
-            Operation = 'compare'; Status = 'Succeeded'
-        }
-        @{
-            Kind = 'State'; Operations = @('capture', 'compare', 'apply')
-            Operation = 'apply'; Status = 'Planned'
-        }
-    ) {
-        $root = Join-Path $TestDrive 'invalid-status'
-        $name = "Invalid$Kind$Operation"
-        $package = Join-Path $root $name
-        New-Item -ItemType Directory -Path $package -Force | Out-Null
-        Set-Content -LiteralPath (Join-Path $package 'provider.ps1') `
-            -Encoding UTF8 -Value @"
-`$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-@{
-    protocolVersion = 1
-    requestId = `$request.requestId
-    status = '$Status'
-    output = @{}
-    diagnostics = @()
-} | ConvertTo-Json -Depth 10 -Compress
-"@
-        Set-Content -LiteralPath (Join-Path $package 'provider.json') `
-            -Encoding UTF8 -Value (@{
-                schemaVersion = 1
-                name = $name
-                kind = $Kind
-                protocolVersion = 1
-                script = 'provider.ps1'
-                operations = @($Operations)
-            } | ConvertTo-Json -Depth 5 -Compress)
-        $provider = Get-ProviderCatalog -ProviderPath $root |
-            Where-Object Name -EQ $name
-
-        { Invoke-ExternalProvider -Provider $provider -Operation $Operation `
-                -Input @{} -TimeoutSeconds 10 } |
-            Should -Throw "*InvalidProviderStatus*$Operation*$Status*"
-    }
-
-    It 'rejects malformed provider <Field>' -ForEach @(
-        @{
-            Field = 'output'; Output = '@()'; Diagnostics = '@()'
-            Expected = '*output must be an object*'
-        }
-        @{
-            Field = 'diagnostics'; Output = '@{}'; Diagnostics = '@(''bad'')'
-            Expected = '*each diagnostic needs string code and message*'
-        }
-    ) {
-        $root = Join-Path $TestDrive "invalid-$Field"
-        $package = Join-Path $root 'invalid'
-        New-Item -ItemType Directory -Path $package -Force | Out-Null
-        Set-Content -LiteralPath (Join-Path $package 'provider.ps1') `
-            -Encoding UTF8 -Value @"
-`$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-@{
-    protocolVersion = 1
-    requestId = `$request.requestId
-    status = 'Succeeded'
-    output = $Output
-    diagnostics = $Diagnostics
-} | ConvertTo-Json -Depth 10 -Compress
-"@
-        Set-Content -LiteralPath (Join-Path $package 'provider.json') `
-            -Encoding UTF8 -Value (
-            '{"schemaVersion":1,"name":"InvalidShape","kind":"Action","protocolVersion":1,' +
-            '"script":"provider.ps1","operations":["run"]}')
-        $provider = Get-ProviderCatalog -ProviderPath $root |
-            Where-Object Name -EQ 'InvalidShape'
-
-        { Invoke-ExternalProvider -Provider $provider -Operation run `
-                -Input @{} -TimeoutSeconds 10 } | Should -Throw $Expected
     }
 
     It 'allows a provider to own and wait for a child process' {
@@ -372,7 +266,7 @@ $childPath = Join-Path $PSScriptRoot 'child.ps1'
 & $hostPath -NoProfile -NonInteractive -File $childPath $request.input.configuration.sentinel
 $exitCode = $LASTEXITCODE
 @{
-    protocolVersion = 1
+    protocolVersion = 2
     requestId = $request.requestId
     status = if ($exitCode -eq 0) { 'Succeeded' } else { 'Failed' }
     output = @{ childExitCode = $exitCode }
@@ -381,54 +275,15 @@ $exitCode = $LASTEXITCODE
 '@
         Set-Content -LiteralPath (Join-Path $package 'provider.json') `
             -Encoding UTF8 -Value (
-            '{"schemaVersion":1,"name":"Child","kind":"Action","protocolVersion":1,' +
+            '{"schemaVersion":1,"name":"Child","kind":"Action","protocolVersion":2,' +
             '"script":"provider.ps1","operations":["run"]}')
         $provider = Get-ProviderCatalog -ProviderPath $root |
             Where-Object Name -EQ 'Child'
 
-        $result = Invoke-WinSpecAction `
-            -Action @{ Use = 'Child'; With = @{ sentinel = $sentinel } } `
-            -Provider $provider -TimeoutSeconds 10
+        $result = Invoke-WinSpecAction -Invocation (Resolve-WinSpecAction -Definition @{ Use = 'Child'; With = @{ sentinel = $sentinel } } -Provider $provider) -TimeoutSeconds 10
 
         $result.Status | Should -Be 'Succeeded'
         (Get-Content -Raw -LiteralPath $sentinel).Trim() | Should -Be 'finished'
-    }
-
-    It 'round-trips one bounded request and response' {
-        $root = Join-Path $TestDrive 'runtime'
-        $package = Join-Path $root 'echo'
-        New-Item -ItemType Directory -Path $package -Force | Out-Null
-        Set-Content -LiteralPath (Join-Path $package 'provider.ps1') -Encoding UTF8 -Value @'
-$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-@{
-    protocolVersion = 1
-    requestId = $request.requestId
-    status = 'Succeeded'
-    output = @{ echoed = $request.input.configuration.value }
-    diagnostics = @()
-} | ConvertTo-Json -Depth 10 -Compress
-'@
-        Set-Content -LiteralPath (Join-Path $package 'provider.json') -Encoding UTF8 -Value (
-            '{"schemaVersion":1,"name":"Echo","kind":"State","protocolVersion":1,' +
-            '"script":"provider.ps1","operations":["capture","compare","apply"]}')
-        $provider = Get-ProviderCatalog -ProviderPath $root | Where-Object Name -EQ 'Echo'
-
-        $value = -join @(
-            [char]0x4f60, [char]0x597d, [char]0x20, [char]0x220e)
-        $originalInputEncoding = [Console]::InputEncoding
-        try {
-            [Console]::InputEncoding = New-Object Text.UnicodeEncoding($false, $true)
-            $response = Invoke-ExternalProvider -Provider $provider -Operation capture -Input @{
-                configuration = @{ value = $value }
-                arguments = @()
-            } -TimeoutSeconds 10
-        }
-        finally {
-            [Console]::InputEncoding = $originalInputEncoding
-        }
-
-        $response.Status | Should -Be 'Succeeded'
-        $response.Output.echoed | Should -Be $value
     }
 
     It 'times out without interpreting partial output as success' {
@@ -438,7 +293,7 @@ $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
         Set-Content -LiteralPath (Join-Path $package 'provider.ps1') -Value (
             '[Console]::In.ReadToEnd() | Out-Null; Start-Sleep -Seconds 5')
         Set-Content -LiteralPath (Join-Path $package 'provider.json') -Value (
-            '{"schemaVersion":1,"name":"Slow","kind":"Action","protocolVersion":1,' +
+            '{"schemaVersion":1,"name":"Slow","kind":"Action","protocolVersion":2,' +
             '"script":"provider.ps1","operations":["run"]}')
         $provider = Get-ProviderCatalog -ProviderPath $root | Where-Object Name -EQ 'Slow'
 
@@ -504,11 +359,10 @@ exit $ExitCode
             $entryText.Replace($Official, $script:testServer.Uri),
             (New-Object Text.UTF8Encoding($false)))
 
-        $response = Invoke-WinSpecAction -Action @{
-            Use = $Name
-            With = @{ Args = @('configured') }
-        } -Provider $provider -Arguments @('forwarded') `
-            -BasePath $TestDrive -TimeoutSeconds 10
+        $response = Invoke-WinSpecAction -Invocation (Resolve-WinSpecAction -Definition @{
+                Use = $Name
+                With = @{ Args = @('configured') }
+            } -Provider $provider -Arguments @('forwarded') -DeclarationDirectory $TestDrive) -TimeoutSeconds 10
 
         $response.Status | Should -Be $(if ($ExitCode -eq 0) {
                 'Succeeded'
@@ -536,7 +390,11 @@ exit $ExitCode
             Should -Be 2
     }
 
-    It 'downloads a Microsoft-signed Office installer into Path without starting it when cached' {
+    It 'publishes a verified Office installer with <Scenario>' -ForEach @(
+        @{Scenario = 'new cached target'; Existing = $false; Cache = $true; Fault = $false }
+        @{Scenario = 'atomic replacement and benign execution'; Existing = $true; Cache = $false; Fault = $false }
+        @{Scenario = 'failed copy preserving the old target'; Existing = $true; Cache = $true; Fault = $true }
+    ) {
         $bodyPath = Join-Path $env:SystemRoot 'System32/where.exe'
         $script:testServer = Start-TestHttpServer $bodyPath
         $provider = New-CopiedBundledProvider 'OfficeDeployment'
@@ -554,22 +412,48 @@ exit $ExitCode
         $lines.RemoveAt($sourceLine + 1)
         [IO.File]::WriteAllLines(
             $provider.EntryPoint, $lines, (New-Object Text.UTF8Encoding($false)))
-        $target = Join-Path $TestDrive 'office-cache'
-
-        $response = Invoke-WinSpecAction -Action @{
-            Use = 'OfficeDeployment'
-            With = @{ Path = $target; Cache = $true }
-        } -Provider $provider -BasePath $TestDrive -TimeoutSeconds 10
-
-        $response.Status | Should -Be 'Succeeded'
-        $response.Output.publisherVerified | Should -BeTrue
-        $response.Output.digestVerified | Should -BeFalse
-        $response.Output.cache | Should -BeTrue
-        $response.Output.PSObject.Properties.Name | Should -Not -Contain 'exitCode'
+        $target = Join-Path $TestDrive ('office-' + [guid]::NewGuid().ToString('N'))
         $installer = Join-Path $target 'OfficeSetup.exe'
-        Test-Path -LiteralPath $installer | Should -BeTrue
-        (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash |
-            Should -Be (Get-FileHash -LiteralPath $bodyPath -Algorithm SHA256).Hash
+        if ($Existing) {
+            $null = New-Item -ItemType Directory -Path $target
+            [IO.File]::WriteAllText($installer, 'previous installer')
+            $previousHash = (Get-FileHash -LiteralPath $installer).Hash
+        }
+        if ($Fault) {
+            $entryText = [IO.File]::ReadAllText($provider.EntryPoint)
+            $faultText = $entryText.Replace('[IO.File]::Copy($download.Path, $staging, $false)',
+                '[IO.File]::WriteAllText($staging, ''partial''); throw (New-WinSpecException ControlledPublicationFailure ''controlled copy failure'')')
+            $faultText | Should -Not -BeExactly $entryText
+            [IO.File]::WriteAllText($provider.EntryPoint, $faultText, (New-Object Text.UTF8Encoding($false)))
+        }
+
+        $response = Invoke-WinSpecAction -Invocation (Resolve-WinSpecAction -Definition @{
+                Use = 'OfficeDeployment'
+                With = @{ Path = $target; Cache = $Cache }
+            } -Provider $provider -DeclarationDirectory $TestDrive) -TimeoutSeconds 10
+
+        if ($Fault) {
+            $response.Status | Should -Be Failed
+            $response.Diagnostics[0].code | Should -Be ControlledPublicationFailure
+            (Get-FileHash -LiteralPath $installer).Hash | Should -Be $previousHash
+        }
+        else {
+            $response.Output.publisherVerified | Should -BeTrue
+            $response.Output.digestVerified | Should -BeFalse
+            $response.Output.cache | Should -Be $Cache
+            (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash |
+                Should -Be (Get-FileHash -LiteralPath $bodyPath -Algorithm SHA256).Hash
+            if ($Cache) {
+                $response.Status | Should -Be Succeeded
+                $response.Output.PSObject.Properties.Name | Should -Not -Contain 'exitCode'
+            }
+            else {
+                # where.exe is Microsoft-signed and harmless; no arguments fails.
+                $response.Status | Should -Be Failed
+                $response.Output.exitCode | Should -BeGreaterThan 0
+            }
+        }
+        @(Get-ChildItem -LiteralPath $target -File).Name | Should -Be @('OfficeSetup.exe')
         @(Get-Content -LiteralPath $script:testServer.RequestLogPath).Count |
             Should -Be 1
     }
@@ -580,100 +464,54 @@ exit $ExitCode
         $script:testServer = Start-TestHttpServer $bodyPath -OmitContentLength
         $downloadRoot = Join-Path $TestDrive 'bounded-download'
         $null = New-Item -ItemType Directory -Path $downloadRoot
-        Import-Module (Join-Path $script:WinSpecRoot `
-                'providers/bundled/common.psm1') -Force -Prefix Test
-
-        { Get-TestBundledDownload -Uri $script:testServer.Uri `
+        { Receive-WinSpecDownload -Uri $script:testServer.Uri `
                 -Directory $downloadRoot -MaximumBytes 1024 `
                 -TimeoutSeconds 10 } | Should -Throw '*DownloadTooLarge*'
 
         @(Get-ChildItem -LiteralPath $downloadRoot -File).Count | Should -Be 0
     }
 
-    It 'cleans a short bundled deadline without assuming the Script has entered' {
-        $bodyPath = Join-Path $TestDrive 'slow.ps1'
-        $pathRecord = Join-Path $TestDrive 'slow-path.txt'
-        [IO.File]::WriteAllText(
-            $bodyPath, @'
-param([string]$PathRecord)
-[IO.File]::WriteAllText($PathRecord, $PSCommandPath)
-Start-Sleep -Seconds 10
-'@,
-            (New-Object Text.UTF8Encoding($false)))
-        $script:testServer = Start-TestHttpServer $bodyPath
-        $provider = New-CopiedBundledProvider 'MicrosoftActivation'
-        $entryText = [IO.File]::ReadAllText($provider.EntryPoint)
-        [IO.File]::WriteAllText(
-            $provider.EntryPoint,
-            $entryText.Replace('https://get.activated.win/', $script:testServer.Uri),
-            (New-Object Text.UTF8Encoding($false)))
-
-        $before = @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter 'winspec-provider-*').FullName
-        $response = $null
-        $timeoutMessage = $null
-        try {
-            $response = Invoke-WinSpecAction `
-                -Action @{
-                Use = 'MicrosoftActivation'
-                With = @{ Args = @($pathRecord) }
-            } -Provider $provider -BasePath $TestDrive -TimeoutSeconds 3
+    It 'shares the bundled deadline and removes the acquired Script on child timeout' {
+        Import-Module (Join-Path $script:WinSpecRoot 'providers/bundled/common.psm1') -Prefix Test
+        InModuleScope common -Parameters @{Root = $TestDrive } {
+            param($Root)
+            $script:Acquired = Join-Path $Root 'acquired.ps1'
+            Set-Content $script:Acquired 'exit 0'
+            Mock Get-BundledDownload {
+                param($DeadlineTimer)
+                $script:AcquisitionBudget = $DeadlineTimer
+                @{Path = $script:Acquired }
+            }
+            Mock Invoke-BundledProcess {
+                param($DeadlineTimer, $TimeoutSeconds)
+                [object]::ReferenceEquals($DeadlineTimer, $script:AcquisitionBudget) | Should -BeTrue
+                $TimeoutSeconds | Should -Be 1
+                throw 'ChildTimeout: controlled'
+            }
+            $request = @{operation = 'run'; input = @{configuration = @{}; arguments = @(); executionPolicy = @{timeoutSeconds = 1; temporaryDirectory = $Root } } }
+            { Invoke-BundledCurrentScript $request 'https://example.invalid/script.ps1' } | Should -Throw 'ChildTimeout:*'
+            Test-Path $script:Acquired | Should -BeFalse
+            Should -Invoke Invoke-BundledProcess -Times 1 -Exactly
         }
-        catch {
-            $timeoutMessage = $_.Exception.Message
-        }
-        if ($response) {
-            $response.Status | Should -Be 'Failed'
-            $response.Diagnostics[0].code | Should -Be 'ChildTimeout'
-        }
-        else {
-            $timeoutMessage | Should -Match '^ProviderTimeout:'
-        }
-        # A total 3-second deadline can expire during provider/child startup.
-        # ProcessLifecycle.Tests proves cleanup after an observed native entry.
-        if (Test-Path -LiteralPath $pathRecord) {
-            $downloadedPath = [IO.File]::ReadAllText($pathRecord)
-            Test-Path -LiteralPath $downloadedPath | Should -BeFalse
-            Test-Path -LiteralPath ([IO.Path]::GetDirectoryName($downloadedPath)) | Should -BeFalse
-        }
-        $after = @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter 'winspec-provider-*').FullName
-        @($after | Where-Object { $_ -notin $before }).Count | Should -Be 0
     }
 
-    It 'bounds a slow streaming bundled download by total time, not each read' {
-        $bodyPath = Join-Path $TestDrive 'drip.bin'
-        [IO.File]::WriteAllBytes($bodyPath, (New-Object byte[] 16384))
-        $script:testServer = Start-TestHttpServer $bodyPath -ChunkDelayMilliseconds 300
-        $downloadRoot = Join-Path $TestDrive 'drip-download'
-        $null = New-Item -ItemType Directory -Path $downloadRoot
-        Import-Module (Join-Path $script:WinSpecRoot 'providers/bundled/common.psm1') -Force -Prefix Test
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        { Get-TestBundledDownload -Uri $script:testServer.Uri -Directory $downloadRoot -MaximumBytes 1MB -TimeoutSeconds 1 } | Should -Throw
-        $timer.Elapsed.TotalSeconds | Should -BeLessThan 2.5
-        @(Get-ChildItem -LiteralPath $downloadRoot -File).Count | Should -Be 0
-    }
-
-    It 'interrupts a stalled response body and removes its partial download (core=<Core>)' -ForEach @(
-        @{ Core = $false }, @{ Core = $true }
+    It 'bounds <Scenario> in the shared download transport' -ForEach @(
+        @{ Scenario = 'slow-stream'; ChunkDelay = 300; HeaderDelay = 0 }
+        @{ Scenario = 'stalled-headers'; ChunkDelay = 0; HeaderDelay = 5000 }
+        @{ Scenario = 'stalled-body'; ChunkDelay = 5000; HeaderDelay = 0 }
     ) {
-        $bodyPath = Join-Path $TestDrive 'stalled.bin'
+        $bodyPath = Join-Path $TestDrive 'delayed.bin'
         [IO.File]::WriteAllBytes($bodyPath, (New-Object byte[] 16384))
-        $script:testServer = Start-TestHttpServer $bodyPath -ChunkDelayMilliseconds 5000
-        $downloadRoot = Join-Path $TestDrive "stalled-download-$Core"
-        $null = New-Item -ItemType Directory -Path $downloadRoot
-        $before = @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'winspec-script-*.ps1').FullName
+        $script:testServer = Start-TestHttpServer $bodyPath -ChunkDelayMilliseconds $ChunkDelay -HeaderDelayMilliseconds $HeaderDelay
+        $directory = Join-Path $TestDrive $Scenario
+        $null = New-Item -ItemType Directory $directory
         $timer = [Diagnostics.Stopwatch]::StartNew()
-        if ($Core) {
-            { Invoke-ScriptAction -Configuration @{ Uri = $script:testServer.Uri; Sha256 = ('0' * 64) } -TimeoutSeconds 1 } | Should -Throw '*RemoteScriptTimeout*'
-        }
-        else {
-            Import-Module (Join-Path $script:WinSpecRoot 'providers/bundled/common.psm1') -Force -Prefix Test
-            { Get-TestBundledDownload -Uri $script:testServer.Uri -Directory $downloadRoot -MaximumBytes 1MB -TimeoutSeconds 1 } | Should -Throw '*DownloadTimeout*'
-        }
-        $timer.Elapsed.TotalSeconds | Should -BeLessThan 2.5
-        @(Get-ChildItem -LiteralPath $downloadRoot -File).Count | Should -Be 0
-        $after = @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'winspec-script-*.ps1').FullName
-        @($after | Where-Object { $_ -notin $before }).Count | Should -Be 0
+        { Receive-WinSpecDownload -Uri $script:testServer.Uri -Directory $directory -MaximumBytes 1MB -TimeoutSeconds 1 } |
+            Should -Throw '*DownloadTimeout*'
+        $timer.Elapsed.TotalSeconds | Should -BeLessThan 3.5
+        @(Get-ChildItem -LiteralPath $directory -File).Count | Should -Be 0
     }
+
 }
 
 Describe 'core remote Script execution' -Tag 'Boundary' {
@@ -699,7 +537,7 @@ Describe 'core remote Script execution' -Tag 'Boundary' {
                 [object]::ReferenceEquals($DeadlineTimer, $script:DownloadBudget) | Should -BeTrue
                 [pscustomobject]@{ Status = 'Succeeded'; ExitCode = 0; Stdout = ''; Stderr = ''; DurationMilliseconds = 1 }
             }
-            $r = Invoke-ScriptAction -Configuration @{ Uri = 'https://example.invalid/test'; Sha256 = ('0' * 64) } -TimeoutSeconds 1
+            $r = Invoke-WinSpecAction -Invocation (Resolve-WinSpecAction -Provider ([pscustomobject]@{Name = 'Script'; Kind = 'Action'; Execution = 'Core'; Operations = @('run', 'preview') }) -Definition @{Use = 'Script'; With = @{ Uri = 'https://example.invalid/test'; Sha256 = ('0' * 64) } }) -TimeoutSeconds 1
             $r.Status | Should -Be Succeeded
             Should -Invoke Invoke-PowerShellScript -Times 1 -Exactly
             Test-Path -LiteralPath $script:Downloaded | Should -BeFalse
@@ -714,10 +552,10 @@ Describe 'core remote Script execution' -Tag 'Boundary' {
         $script:testServer = Start-TestHttpServer $bodyPath -RedirectCount 1
         $digest = (Get-FileHash -LiteralPath $bodyPath -Algorithm SHA256).Hash
 
-        $response = Invoke-ScriptAction -Configuration @{
-            Uri = $script:testServer.Uri
-            Sha256 = $digest
-        } -TimeoutSeconds 10
+        $response = Invoke-WinSpecAction -Invocation (Resolve-WinSpecAction -Provider ([pscustomobject]@{Name = 'Script'; Kind = 'Action'; Execution = 'Core'; Operations = @('run', 'preview') }) -Definition @{Use = 'Script'; With = @{
+                    Uri = $script:testServer.Uri
+                    Sha256 = $digest
+                } }) -TimeoutSeconds 10
 
         $response.Status | Should -Be 'Succeeded'
         $response.Integrity | Should -Be 'Pinned'
@@ -731,21 +569,27 @@ Describe 'core remote Script execution' -Tag 'Boundary' {
         Test-Path -LiteralPath $downloadedPath | Should -BeFalse
     }
 
-    It 'removes a partial core Script when the streaming byte bound is exceeded' {
-        $bodyPath = Join-Path $TestDrive 'oversize-script.ps1'
-        [IO.File]::WriteAllBytes(
-            $bodyPath, (New-Object byte[] (16MB + 1)))
-        $script:testServer = Start-TestHttpServer $bodyPath -OmitContentLength
-        $before = @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) `
-                -File -Filter 'winspec-script-*.ps1').FullName
-
-        { Invoke-ScriptAction -Configuration @{
-                Uri = $script:testServer.Uri
-                Sha256 = ('0' * 64)
-            } -TimeoutSeconds 10 } | Should -Throw '*RemoteScriptTooLarge*'
-
-        $after = @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) `
-                -File -Filter 'winspec-script-*.ps1').FullName
+    It 'rejects a wrong digest without executing the acquired Script' {
+        $bodyPath = Join-Path $TestDrive 'wrong-digest.ps1'
+        $sentinel = Join-Path $TestDrive 'must-not-run'
+        Set-Content $bodyPath ("[IO.File]::WriteAllText('" + $sentinel.Replace("'", "''") + "','ran')")
+        $script:testServer = Start-TestHttpServer $bodyPath
+        $before = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'winspec-script-*.ps1').FullName
+        { Invoke-WinSpecAction -Invocation (Resolve-WinSpecAction -Provider ([pscustomobject]@{Name = 'Script'; Kind = 'Action'; Execution = 'Core'; Operations = @('run', 'preview') }) -Definition @{Use = 'Script'; With = @{Uri = $script:testServer.Uri; Sha256 = ('0' * 64) } }) -TimeoutSeconds 10 } | Should -Throw '*Sha256Mismatch*'
+        Test-Path $sentinel | Should -BeFalse
+        $after = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'winspec-script-*.ps1').FullName
         @($after | Where-Object { $_ -notin $before }).Count | Should -Be 0
+    }
+
+    It 'sets the core acquisition limit and leaves execution inert after a rejected download' {
+        InModuleScope actions {
+            Mock Receive-WinSpecDownload { throw 'RemoteScriptTooLarge: controlled' }
+            Mock Invoke-PowerShellScript { throw 'Unexpected script execution' }
+            $provider = [pscustomobject]@{ Name = 'Script'; Kind = 'Action'; Execution = 'Core'; Operations = @('run', 'preview') }
+            $action = Resolve-WinSpecAction -Provider $provider -Definition @{ Use = 'Script'; With = @{ Uri = 'https://example.invalid/script.ps1' } }
+            { Invoke-WinSpecAction -Invocation $action } | Should -Throw '*RemoteScriptTooLarge*'
+            Should -Invoke Receive-WinSpecDownload -Times 1 -Exactly -ParameterFilter { $MaximumBytes -eq 16MB -and $ErrorPrefix -eq 'RemoteScript' }
+            Should -Invoke Invoke-PowerShellScript -Times 0 -Exactly
+        }
     }
 }

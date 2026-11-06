@@ -33,7 +33,7 @@ class ProcessFixture
             string id = Regex.Match(request, "\"requestId\"\\s*:\\s*\"([^\"]+)\"").Groups[1].Value;
             string operation = Regex.Match(request, "\"operation\"\\s*:\\s*\"([^\"]+)\"").Groups[1].Value;
             File.AppendAllText("operations.log", operation + "|" + Process.GetCurrentProcess().Id + "@" + Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks + "\n");
-            Console.Out.Write("{\"protocolVersion\":1,\"requestId\":\"" + id + "\",\"status\":\"" + (operation == "preview" ? "Planned" : "Succeeded") + "\",\"output\":{},\"diagnostics\":[]}");
+            Console.Out.Write("{\"protocolVersion\":2,\"requestId\":\"" + id + "\",\"status\":\"" + (operation == "preview" ? "Planned" : "Succeeded") + "\",\"output\":{},\"diagnostics\":[]}");
             return;
         }
         if (mode == "noinput") { Thread.Sleep(15000); return; }
@@ -67,7 +67,7 @@ class ProcessFixture
             var header = new StringBuilder();
             for (int i = 0; i < 512; i++) { int c = Console.In.Read(); if (c < 0) break; header.Append((char)c); }
             string id = Regex.Match(header.ToString(), "\"requestId\"\\s*:\\s*\"([^\"]+)\"").Groups[1].Value;
-            Console.Out.Write("{\"protocolVersion\":1,\"requestId\":\"" + id + "\",\"status\":\"Succeeded\",\"output\":{\"blob\":\"");
+            Console.Out.Write("{\"protocolVersion\":2,\"requestId\":\"" + id + "\",\"status\":\"Succeeded\",\"output\":{\"blob\":\"");
             Console.Out.Write(new string('x', 1024 * 1024));
             Console.Out.Write("\"},\"diagnostics\":[]}"); Console.Out.Flush();
             Console.In.ReadToEnd();

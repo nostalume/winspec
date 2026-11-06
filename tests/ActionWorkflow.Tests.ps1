@@ -1,13 +1,13 @@
 BeforeAll {
     . (Join-Path $PSScriptRoot 'TestSupport.ps1')
-    Import-Module (Join-Path $PSScriptRoot '../winspec/provider-runtime.psm1') -Force
+    Import-Module (Join-Path $PSScriptRoot '../src/provider-runtime.psm1')
     $script:RepoRoot = Resolve-Path (Join-Path $PSScriptRoot '..')
-    $script:WinSpec = Join-Path (Join-Path $script:RepoRoot 'winspec') 'winspec.ps1'
+    $script:WinSpec = Join-Path (Join-Path $script:RepoRoot 'src') 'winspec.ps1'
 
     function Invoke-WinSpecProcess {
         param([string[]]$Arguments)
-        $r = Invoke-TestProcess -Path $script:WinSpec -Arguments $Arguments
-        [pscustomobject]@{ ExitCode = $r.ExitCode; Text = ($r.Stdout + $r.Stderr).Trim() }
+        $r = Invoke-TestCommand $Arguments
+        [pscustomobject]@{ ExitCode = $r.ExitCode; Text = ($r.Result | ConvertTo-Json -Depth 64 -Compress) }
     }
 
     function Write-TestJson {
@@ -29,7 +29,7 @@ param([string]$Space, [string]$Empty, [string]$Quote, [string]$Slash, [string]$F
 '@
         $configured = @('two words', '', 'quote"inside', 'trailing\', 'configured')
         Write-TestJson $specPath @{
-            SchemaVersion = 1
+            SchemaVersion = 2
             Actions = @{
                 arguments = @{
                     Use = 'Script'
@@ -58,7 +58,7 @@ param([string]$Space, [string]$Empty, [string]$Quote, [string]$Slash, [string]$F
         Set-Content -LiteralPath $scriptPath -Encoding utf8 -Value 'exit 0'
         $specPath = Join-Path $TestDrive 'digest.winspec.json'
         Write-TestJson $specPath @{
-            SchemaVersion = 1
+            SchemaVersion = 2
             Actions = @{
                 local = @{
                     Use = 'Script'
@@ -70,23 +70,23 @@ param([string]$Space, [string]$Empty, [string]$Quote, [string]$Slash, [string]$F
             }
         }
 
-        $result = Invoke-WinSpecProcess @('validate', $specPath, '-Json')
+        $result = Invoke-WinSpecProcess @('validate', '-Spec', $specPath, '-Json')
 
         $result.ExitCode | Should -Be 2
-        $result.Text | Should -Match 'InvalidSha256'
+        (ConvertFrom-Json $result.Text).diagnostics[0].code | Should -Be 'InvalidSha256'
     }
 
-    It 'rejects obsolete flat Script fields' {
+    It 'rejects Script fields outside With' {
         $specPath = Join-Path $TestDrive 'flat.winspec.json'
         Write-TestJson $specPath @{
-            SchemaVersion = 1
+            SchemaVersion = 2
             Actions = @{ old = @{ Use = 'Script'; File = './old.ps1' } }
         }
 
-        $result = Invoke-WinSpecProcess @('validate', $specPath, '-Json')
+        $result = Invoke-WinSpecProcess @('validate', '-Spec', $specPath, '-Json')
 
         $result.ExitCode | Should -Be 2
-        $result.Text | Should -Match 'UnknownActionField'
+        (ConvertFrom-Json $result.Text).diagnostics[0].code | Should -Be 'UnknownActionField'
     }
 
     It 'rejects interactive machine output before starting the script' {
@@ -96,7 +96,7 @@ param([string]$Space, [string]$Empty, [string]$Quote, [string]$Slash, [string]$F
             "Set-Content -LiteralPath '$sentinel' -Value started")
 
         $result = Invoke-WinSpecProcess @(
-            'run', $scriptPath, '-Interactive', '-Json')
+            'run', '-File', $scriptPath, '-Interactive', '-Json')
 
         $result.ExitCode | Should -Be 2
         Test-Path -LiteralPath $sentinel | Should -BeFalse
@@ -105,7 +105,7 @@ param([string]$Space, [string]$Empty, [string]$Quote, [string]$Slash, [string]$F
     It 'previews a named unpinned HTTPS Script through a Workflow' {
         $specPath = Join-Path $TestDrive 'remote-workflow.winspec.json'
         Write-TestJson $specPath @{
-            SchemaVersion = 1
+            SchemaVersion = 2
             Actions = @{
                 remote = @{
                     Use = 'Script'
@@ -131,7 +131,7 @@ param([string]$Space, [string]$Empty, [string]$Quote, [string]$Slash, [string]$F
     It 'rejects a named unpinned HTTP Script during validation' {
         $specPath = Join-Path $TestDrive 'insecure-remote.winspec.json'
         Write-TestJson $specPath @{
-            SchemaVersion = 1
+            SchemaVersion = 2
             Actions = @{
                 remote = @{
                     Use = 'Script'
@@ -140,11 +140,42 @@ param([string]$Space, [string]$Empty, [string]$Quote, [string]$Slash, [string]$F
             }
         }
 
-        $result = Invoke-WinSpecProcess @('validate', $specPath, '-Json')
+        $result = Invoke-WinSpecProcess @('validate', '-Spec', $specPath, '-Json')
 
         $result.ExitCode | Should -Be 2
         ($result.Text | ConvertFrom-Json).diagnostics[0].code |
             Should -Be 'InsecureRemoteScript'
+    }
+
+    It 'plans a pinned HTTP Script with the same digest in both run forms' {
+        $uri = 'http://127.0.0.1:1/current.ps1'
+        $digest = 'a' * 64
+        $path = Join-Path $TestDrive 'pinned.json'
+        Write-TestJson $path @{
+            SchemaVersion = 2
+            Actions = @{ Keys = @{ Use = 'Script'; With = @{ Uri = $uri; Sha256 = $digest } } }
+        }
+        foreach ($selection in @(
+                , @('-Uri', $uri, '-Sha256', $digest)
+                , @('Keys', '-Spec', $path)
+            )) {
+            $outcome = Invoke-TestCommand (@('run') + $selection + @('-DryRun', '-Json'))
+            $outcome.ExitCode | Should -Be 0
+            $plan = $outcome.Result.results.actions[0]
+            if ($plan.result) { $plan = $plan.result }
+            $plan.Status | Should -Be Planned
+            $plan.Integrity | Should -Be Pinned
+            $plan.ExpectedSha256 | Should -BeExactly $digest
+        }
+        (Invoke-TestCommand @('actions', '-Spec', $path, '-Json')).Result.results.actions[0].name | Should -BeExactly Keys
+    }
+
+    It 'rejects a non-ps1 Script source during static validation' {
+        $path = Join-Path $TestDrive 'wrong-extension.json'
+        Write-TestJson $path @{ SchemaVersion = 2; Actions = @{ demo = @{ Use = 'Script'; With = @{ File = './script.txt' } } } }
+        $outcome = Invoke-TestCommand @('validate', '-Spec', $path, '-Json')
+        $outcome.ExitCode | Should -Be 2
+        $outcome.Result.diagnostics[0].code | Should -Be InvalidScriptFile
     }
 }
 
@@ -157,7 +188,7 @@ Describe 'top-level Workflows' -Tag 'Flow' {
         Set-Content -LiteralPath $scriptPath -Encoding utf8 -Value (
             'param([string]$Path,[string]$Value); Add-Content -LiteralPath $Path -Value $Value')
         Write-TestJson $script:specPath @{
-            SchemaVersion = 1
+            SchemaVersion = 2
             Actions = @{
                 first = @{
                     Use = 'Script'
@@ -180,8 +211,15 @@ Describe 'top-level Workflows' -Tag 'Flow' {
     }
 
     It 'runs named Actions sequentially and publishes a forced Capture' {
+        Import-Module (Join-Path $script:RepoRoot 'src/actions.psm1')
+        Mock Invoke-PowerShellScript -ModuleName actions {
+            param($Arguments)
+            Add-Content -LiteralPath $Arguments[0] -Value $Arguments[1]
+            [pscustomobject]@{Status = 'Succeeded'; ExitCode = 0 }
+        }
+
         $output = Join-Path $TestDrive 'workflow-captured.json'
-        [IO.File]::WriteAllText($output, '{"SchemaVersion":1,"BeforeOverwrite":true}')
+        [IO.File]::WriteAllText($output, '{"SchemaVersion":2,"BeforeOverwrite":true}')
         $value = Get-Content -Raw -LiteralPath $script:specPath | ConvertFrom-Json
         # No State sections: spec-scoped Capture observes no live providers.
         $value.Workflows.ordered.Steps = @($value.Workflows.ordered.Steps) + @(
@@ -197,7 +235,7 @@ Describe 'top-level Workflows' -Tag 'Flow' {
         @($document.results.steps.status) | Should -Be @('Succeeded', 'Succeeded', 'Succeeded')
         $document.results.steps[2].Kind | Should -Be 'Capture'
         $published = Get-Content -Raw -LiteralPath $output | ConvertFrom-Json
-        $published.SchemaVersion | Should -Be 1
+        $published.SchemaVersion | Should -Be 2
         @($published.PSObject.Properties.Name) | Should -Be @('SchemaVersion')
     }
 
@@ -247,6 +285,6 @@ Describe 'top-level Workflows' -Tag 'Flow' {
 
         $result.ExitCode | Should -Be 2
         Test-Path -LiteralPath $script:orderPath | Should -BeFalse
-        $result.Text | Should -Match 'CaptureOverwritesInput'
+        (ConvertFrom-Json $result.Text).diagnostics[0].code | Should -Be 'CaptureOverwritesInput'
     }
 }

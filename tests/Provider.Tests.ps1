@@ -1,387 +1,269 @@
-# Provider-Specific Integration Tests
-# Tests for individual provider modules
-
 BeforeAll {
-    # Import core modules directly (do NOT dot-source winspec.ps1)
-    $winspecRoot = Join-Path (Join-Path $PSScriptRoot "..") "winspec"
-
-    Import-Module (Join-Path $winspecRoot "logging.psm1")                  -Force -Global
-    Import-Module (Join-Path $winspecRoot "spec.psm1")                     -Force -Global
-    Import-Module (Join-Path $winspecRoot "schema.psm1")                   -Force -Global
-    Import-Module (Join-Path $winspecRoot "state.psm1")                    -Force -Global
-    Import-Module (Join-Path (Join-Path $winspecRoot "providers") "registry.psm1") -Force -Global
-    Import-Module (Join-Path (Join-Path $winspecRoot "providers") "feature.psm1") -Force -Global
-    Import-Module (Join-Path (Join-Path $winspecRoot "providers") "service.psm1") -Force -Global
-}
-
-Describe "Registry Provider" -Tag 'Unit' {
-    Context "Provider contract" {
-        It "Should export the live State setter used by the dispatcher" {
-            Get-Command Set-RegistryState -ErrorAction SilentlyContinue | Should -Not -BeNullOrEmpty
-        }
-
-        It "Should expose registry map metadata and allowed values" {
-            InModuleScope registry {
-                $maps = Get-RegistryMaps
-
-                $maps.Explorer.Description | Should -Not -BeNullOrEmpty
-                $maps.Explorer.Scope | Should -Be "HKCU"
-                $maps.Explorer.Properties.ShowHidden.AllowedValues | Should -Contain $true
-                $maps.Theme.Properties.AppTheme.AllowedValues | Should -Contain "dark"
-                $maps.Taskbar.Properties.Alignment.AllowedValues | Should -Contain "left"
-                $maps.Start.Properties.ShowRecommendations.AllowedValues | Should -Contain $false
-            }
-        }
-    }
-
-    Context "Get-RegistryValue" {
-        It "Should get registry value" {
-            # Mock Get-ItemProperty inside the registry module scope
-            InModuleScope registry {
-                Mock Get-ItemProperty {
-                    return [PSCustomObject]@{ TestValue = "TestData" }
-                }
-
-                $value = Get-RegistryValue -Path "HKCU:\Software\TestKey" -Property "TestValue"
-                $value | Should -Be "TestData"
-            }
-        }
-    }
-
-    Context "Test-RegistryState" {
-        It "Should test registry state with desired hashtable" {
-            InModuleScope registry {
-                # Use Desktop.MenuShowDelay which has no Map - plain string comparison
-                Mock Get-RegistryMaps {
-                    return @{
-                        Desktop = @{
-                            Path = "HKCU:\Control Panel\Desktop"
-                            Properties = @{
-                                MenuShowDelay = @{
-                                    Name = "MenuShowDelay"
-                                    Type = "String"
-                                }
-                            }
-                        }
-                    }
-                }
-                # Return the same value as desired so Test-RegistryState returns $true
-                Mock Get-ItemProperty {
-                    return [PSCustomObject]@{ MenuShowDelay = "400" }
-                }
-
-                $desired = @{ Desktop = @{ MenuShowDelay = "400" } }
-                $result = Test-RegistryState -Desired $desired
-                $result | Should -BeTrue
-            }
-        }
-    }
-
-    Context "Set-RegistryValue" {
-        It "Should set registry value without error" {
-            InModuleScope registry {
-                Mock Test-Path { return $true }
-                Mock Set-ItemProperty { }
-
-                { Set-RegistryValue -Path "HKCU:\Software\TestKey" -Property "TestValue" -Type "String" -Value "TestData" } | Should -Not -Throw
-            }
-        }
+    $script:Root = Join-Path $PSScriptRoot '../src'
+    Import-Module (Join-Path $script:Root 'providers/registry.psm1')
+    Import-Module (Join-Path $script:Root 'providers/service.psm1')
+    Import-Module (Join-Path $script:Root 'providers/feature.psm1')
+    Import-Module (Join-Path $script:Root 'state-result.psm1')
+    InModuleScope feature {
+        function script:Get-WindowsOptionalFeature { [CmdletBinding()]param([switch]$Online, [string]$FeatureName) throw 'Feature read must be mocked' }
+        function script:Enable-WindowsOptionalFeature { [CmdletBinding()]param([switch]$Online, [string]$FeatureName, [switch]$NoRestart, [switch]$All) throw 'Feature enable must be mocked' }
+        function script:Disable-WindowsOptionalFeature { [CmdletBinding()]param([switch]$Online, [string]$FeatureName, [switch]$NoRestart) throw 'Feature disable must be mocked' }
     }
 }
 
-Describe "Feature Provider" -Tag 'Unit' {
-    Context "Provider contract" {
-        It "Should export the live State setter used by the dispatcher" {
-            Get-Command Set-FeatureState -ErrorAction SilentlyContinue | Should -Not -BeNullOrEmpty
+Describe 'core State API boundaries' -Tag Unit {
+    It 'exports exactly the three owned <Name> operations' -ForEach @(@{Name = 'Registry' }, @{Name = 'Service' }, @{Name = 'Feature' }) {
+        @((Get-Module $Name).ExportedFunctions.Keys | Sort-Object) | Should -Be @("Compare-${Name}State", "Get-${Name}State", "Set-${Name}State")
+    }
+    It 'compares declared fields without reading the machine' {
+        $observed = New-WinSpecStateResult Succeeded @{Values = @{WSearch = @{State = 'Running'; Startup = 'Manual' } }; Missing = @() }
+        (Compare-ServiceState $observed @{WSearch = @{State = 'running' } }).Status | Should -Be Unchanged
+        $result = Compare-ServiceState $observed @{WSearch = @{Startup = 'automatic' } }
+        $result.Output.Differences.Count | Should -Be 1
+        $result.Output.Differences[0].Path | Should -Be Service.WSearch.Startup
+    }
+    It 'does not convert a failed observation into an unchanged comparison' {
+        $observed = New-WinSpecStateResult Failed @{Values = @{}; Missing = @() } @((New-WinSpecStateDiagnostic ReadDenied Service denied))
+        (Compare-ServiceState $observed @{}).Status | Should -Be Failed
+    }
+    It 'does not coerce raw strings into Boolean facts' {
+        $observed = New-WinSpecStateResult Succeeded @{Values = @{Explorer = @{ShowHidden = 'true' } }; Missing = @() }
+        (Compare-RegistryState $observed @{Explorer = @{ShowHidden = $true } }).Status | Should -Be Different
+    }
+}
+
+Describe 'Registry observation and effects' -Tag Unit {
+    BeforeEach {
+        Mock Get-ItemProperty -ModuleName registry { [pscustomobject]@{} }
+        Mock Test-Path -ModuleName registry { $true }
+        Mock Set-ItemProperty -ModuleName registry { throw 'Unexpected write' }
+    }
+    It 'recognizes mapped <Category>.<Property> without writing' -ForEach @(
+        @{Category = 'Explorer'; Property = 'ShowHidden'; Desired = $true; Native = 'Hidden'; Raw = 1 }
+        @{Category = 'Explorer'; Property = 'ShowFileExt'; Desired = $false; Native = 'HideFileExt'; Raw = 1 }
+        @{Category = 'Taskbar'; Property = 'Alignment'; Desired = 'left'; Native = 'TaskbarAl'; Raw = 0 }
+        @{Category = 'Theme'; Property = 'AppTheme'; Desired = 'dark'; Native = 'AppsUseLightTheme'; Raw = 0 }
+    ) {
+        InModuleScope registry -Parameters @{Category = $Category; Property = $Property; Desired = $Desired; Native = $Native; Raw = $Raw } {
+            param($Category, $Property, $Desired, $Native, $Raw)
+            Mock Get-ItemProperty { [pscustomobject]@{$Native = $Raw } }
+            $read = Get-RegistryState -Selection @{$Category = @($Property) }
+            $read.Output.Values[$Category][$Property] | Should -Be $Desired
+            (Compare-RegistryState $read @{$Category = @{$Property = $Desired } }).Status | Should -Be Unchanged
+            (Set-RegistryState @{$Category = @{$Property = $Desired } }).Status | Should -Be Unchanged
+            Should -Invoke Set-ItemProperty -Times 0 -Exactly
         }
     }
-
-
-    Context "Feature privilege boundaries" {
-        It "Should not spawn elevated scripts when exporting features without Administrator privileges" {
-            InModuleScope feature {
-                Mock Test-IsAdmin { return $false }
-                $state = Export-FeatureState
-
-                $state.Count | Should -Be 0
-            }
-        }
-
-        It "Should refuse to mutate features when process is not elevated" {
-            InModuleScope feature {
-                Mock Test-IsAdmin { return $false }
-                $output = @(Set-FeatureState `
-                        -Desired @{ TestFeature = "enabled" } 6>&1)
-                $result = $output[0]
-
-                $output.Count | Should -Be 1
-                $result.Status | Should -Be "Error"
-                $result.Reason | Should -Be "RequiresAdministrator"
-            }
-        }
+    It 'reads two selected fields from their shared key once' {
+        Mock Get-ItemProperty -ModuleName registry { [pscustomobject]@{Hidden = 1; HideFileExt = 0 } }
+        $read = Get-RegistryState -Selection @{Explorer = @('ShowHidden', 'ShowFileExt') }
+        $read.Output.Values.Explorer.ShowHidden | Should -BeTrue
+        $read.Output.Values.Explorer.ShowFileExt | Should -BeTrue
+        Should -Invoke Get-ItemProperty -ModuleName registry -Times 1 -Exactly
     }
-
-    Context "Get-FeatureState" {
-        It "Should get feature state" {
-            # Get-FeatureState calls Export-FeatureState; mock it in feature module scope
-            InModuleScope feature {
-                Mock Export-FeatureState {
-                    return @{ TestFeature = "Enabled" }
-                }
-
-                $state = Get-FeatureState -FeatureName "TestFeature"
-                $state | Should -Not -BeNullOrEmpty
-                $state | Should -Be "Enabled"
-            }
-        }
+    It 'preserves the unsigned DWORD domain when Windows returns a negative Int32' {
+        Mock Get-ItemProperty -ModuleName registry { [pscustomobject]@{ForegroundLockTimeout = [int]-1 } }
+        $desired = @{Desktop = @{ForegroundLockTimeout = [long]4294967295 } }
+        $read = Get-RegistryState -Selection @{Desktop = @('ForegroundLockTimeout') }
+        $read.Output.Values.Desktop.ForegroundLockTimeout | Should -Be 4294967295
+        (Compare-RegistryState $read $desired).Status | Should -Be Unchanged
+        (Set-RegistryState $desired).Status | Should -Be Unchanged
+        Should -Invoke Set-ItemProperty -ModuleName registry -Times 0 -Exactly
     }
-
-    Context "Test-FeatureState" {
-        It "Should test feature state with desired hashtable" {
-            InModuleScope feature {
-                Mock Export-FeatureState {
-                    return @{ TestFeature = "Enabled" }
-                }
-
-                $desired = @{ TestFeature = "enabled" }
-                $result = Test-FeatureState -Desired $desired
-                $result | Should -BeTrue
-            }
-        }
+    It 'treats absence as missing and explicitly writes the desired value' {
+        Mock Set-ItemProperty -ModuleName registry {}
+        $read = Get-RegistryState -Selection @{Explorer = @('ShowFileExt') }
+        $read.Output.Missing | Should -Be @('Registry.Explorer.ShowFileExt')
+        (Compare-RegistryState $read @{Explorer = @{ShowFileExt = $false } }).Output.Differences[0].Type | Should -Be Added
+        (Set-RegistryState @{Explorer = @{ShowFileExt = $false } }).Output.Resources[0].Status | Should -Be Applied
+        Should -Invoke Set-ItemProperty -ModuleName registry -Times 1 -Exactly -ParameterFilter { $Value -eq 1 -and $Name -eq 'HideFileExt' }
     }
-
-    Context "Set-FeatureState" {
-        It "Should process feature state with WhatIf" {
-            InModuleScope feature {
-                Mock Export-FeatureState { return @{ TestFeature = "Disabled" } }
-
-                { Set-FeatureState -Desired @{ TestFeature = "enabled" } -WhatIf } | Should -Not -Throw
-            }
-        }
+    It 'preserves access failure and performs no write or default substitution' {
+        Mock Get-ItemProperty -ModuleName registry { throw [UnauthorizedAccessException]::new('denied') }
+        $read = Get-RegistryState -Selection @{Explorer = @('ShowFileExt') }
+        $read.Status | Should -Be Failed
+        $read.Diagnostics[0].code | Should -Be RegistryReadFailed
+        (Set-RegistryState @{Explorer = @{ShowFileExt = $false } }).Status | Should -Be Failed
+        Should -Invoke Set-ItemProperty -ModuleName registry -Times 0 -Exactly
     }
-
-    Context "Compare-FeatureState" {
-        It "Should not report a diff when desired lowercase state matches exported Windows state" {
-            InModuleScope feature {
-                $diffs = Compare-FeatureState `
-                    -System @{ TestFeature = "Enabled" } `
-                    -Desired @{ TestFeature = "enabled" }
-
-                $diffs | Should -BeNullOrEmpty
-            }
-        }
-
-        It "Should not report omitted system features as removed in sparse desired specs" {
-            InModuleScope feature {
-                $diffs = Compare-FeatureState `
-                    -System @{ TestFeature = "Enabled"; UnmanagedFeature = "Disabled" } `
-                    -Desired @{ TestFeature = "enabled" }
-
-                $diffs | Should -BeNullOrEmpty
-            }
-        }
+    It 'preserves a successful sibling when another write emits a nonterminating error' {
+        Mock Get-ItemProperty -ModuleName registry { [pscustomobject]@{MenuShowDelay = '400'; ForegroundLockTimeout = 200 } }
+        Mock Set-ItemProperty -ModuleName registry { if ($Name -eq 'ForegroundLockTimeout') { Write-Error 'controlled denial' } }
+        $result = Set-RegistryState @{Desktop = @{MenuShowDelay = '0'; ForegroundLockTimeout = 0 } }
+        $result.Status | Should -Be Failed
+        @($result.Output.Resources.Status | Sort-Object) | Should -Be @('Applied', 'Failed')
+        $result.Diagnostics[0].resource | Should -Be Registry.Desktop.ForegroundLockTimeout
     }
+    It 'does not read an explicitly empty selection or write during WhatIf' {
+        (Get-RegistryState -Selection @{}).Output.Values.Count | Should -Be 0
+        Should -Invoke Get-ItemProperty -ModuleName registry -Times 0 -Exactly
+        $result = Set-RegistryState @{Explorer = @{ShowHidden = $true } } -WhatIf
+        $result.Status | Should -Be Planned
+        Should -Invoke Set-ItemProperty -ModuleName registry -Times 0 -Exactly
+    }
+}
 
-    Context "Test-FeatureState" {
-        It "Should return false when a desired feature is missing from exported state" {
-            InModuleScope feature {
-                Mock Export-FeatureState { return @{} }
-
-                $result = Test-FeatureState -Desired @{ MissingFeature = "enabled" }
-
-                $result | Should -BeFalse
+Describe 'Service observation and effects' -Tag Unit {
+    BeforeEach {
+        Mock Get-Service -ModuleName service { [pscustomobject]@{Name = 'WSearch'; Status = 'Running'; StartType = 'Manual' } }
+        Mock Test-IsAdmin -ModuleName service { $true }
+        Mock Set-Service -ModuleName service {}
+        Mock Start-Service -ModuleName service {}
+        Mock Stop-Service -ModuleName service {}
+    }
+    It 'reads only selected managed names and normalizes values without formatting' {
+        Mock Format-Table -ModuleName service { throw 'Unexpected formatting' }
+        $read = Get-ServiceState -Selection @{ WSearch = @('Startup', 'State') }
+        $read.Output.Values.WSearch.State | Should -Be running
+        $read.Output.Values.WSearch.Startup | Should -Be manual
+        Should -Invoke Get-Service -ModuleName service -Times 1 -Exactly -ParameterFilter { $Name.Count -eq 1 -and $Name[0] -eq 'WSearch' }
+    }
+    It 'distinguishes a paused service from stopped and actually stops it' {
+        Mock Get-Service -ModuleName service { [pscustomobject]@{Name = 'WSearch'; Status = 'Paused'; StartType = 'Manual' } }
+        $read = Get-ServiceState -Selection @{ WSearch = @('Startup', 'State') }
+        (Compare-ServiceState $read @{WSearch = @{State = 'stopped' } }).Status | Should -Be Different
+        $result = Set-ServiceState @{WSearch = @{State = 'stopped' } }
+        $result.Output.Resources[0].Status | Should -Be Applied
+        Should -Invoke Stop-Service -ModuleName service -Times 1 -Exactly
+    }
+    It 'ignores undeclared fields but emits a receipt for each declared field' {
+        $result = Set-ServiceState @{WSearch = @{State = 'RUNNING' } }
+        $result.Status | Should -Be Unchanged
+        $result.Output.Resources.Count | Should -Be 1
+        Should -Invoke Set-Service -ModuleName service -Times 0 -Exactly
+        Should -Invoke Start-Service -ModuleName service -Times 0 -Exactly
+        Should -Invoke Stop-Service -ModuleName service -Times 0 -Exactly
+    }
+    It 'reports missing services instead of claiming equality' {
+        Mock Get-Service -ModuleName service { @() }
+        $read = Get-ServiceState -Selection @{ WSearch = @('Startup', 'State') }
+        $read.Output.Missing | Should -Be @('Service.WSearch')
+        (Compare-ServiceState $read @{WSearch = @{State = 'running' } }).Status | Should -Be Different
+        $result = Set-ServiceState @{WSearch = @{State = 'running' } }
+        $result.Diagnostics[0].code | Should -Be ServiceNotFound
+        Should -Invoke Start-Service -ModuleName service -Times 0 -Exactly
+    }
+    It 'does not convert service access errors into missing facts' {
+        Mock Get-Service -ModuleName service { throw 'denied' }
+        $read = Get-ServiceState -Selection @{ WSearch = @('Startup', 'State') }
+        $read.Status | Should -Be Failed
+        $read.Diagnostics[0].code | Should -Be ServiceReadFailed
+        (Compare-ServiceState $read @{WSearch = @{State = 'running' } }).Status | Should -Be Failed
+    }
+    It 'rejects unmaintained names and performs no read for an empty selection' {
+        (Get-ServiceState -Selection @{ EventLog = @('State') }).Diagnostics[0].code | Should -Be ServiceNotManaged
+        (Get-ServiceState -Selection @{ WSearch = @() }).Output.Values.Count | Should -Be 0
+        Should -Invoke Get-Service -ModuleName service -Times 0 -Exactly
+        { Set-ServiceState @{EventLog = @{State = 'stopped' } } } | Should -Throw '*InvalidStateConfiguration*'
+    }
+    It 'requires elevation for changes and preserves WhatIf without mutation' {
+        Mock Test-IsAdmin -ModuleName service { $false }
+        $result = Set-ServiceState @{WSearch = @{State = 'stopped'; Startup = 'disabled' } }
+        $result.Status | Should -Be Failed
+        @($result.Diagnostics.code | Select-Object -Unique) | Should -Be @('RequiresAdministrator')
+        (Set-ServiceState @{WSearch = @{State = 'stopped' } } -WhatIf).Status | Should -Be Planned
+        Should -Invoke Stop-Service -ModuleName service -Times 0 -Exactly
+        Should -Invoke Set-Service -ModuleName service -Times 0 -Exactly
+    }
+    It 'preserves sibling effects after a startup failure' {
+        Mock Set-Service -ModuleName service { throw 'denied' }
+        $result = Set-ServiceState @{WSearch = @{Startup = 'disabled'; State = 'stopped' } }
+        $result.Status | Should -Be Failed
+        @($result.Output.Resources.Status | Sort-Object) | Should -Be @('Applied', 'Failed')
+        Should -Invoke Stop-Service -ModuleName service -Times 1 -Exactly
+    }
+    It 'reobserves later services changed by an earlier dependency stop' {
+        InModuleScope service {
+            $script:ServiceData = @{
+                SysMain = [pscustomobject]@{Name = 'SysMain'; Status = 'Running'; StartType = 'Automatic' }
+                WSearch = [pscustomobject]@{Name = 'WSearch'; Status = 'Running'; StartType = 'Automatic' }
             }
+            Mock Get-Service { param($Name) $script:ServiceData[$Name[0]] }
+            Mock Stop-Service { param($Name) if ($Name -eq 'SysMain') { $script:ServiceData.WSearch.Status = 'Stopped' } }
+            $result = Set-ServiceState @{SysMain = @{State = 'stopped' }; WSearch = @{State = 'running' } }
+            $result.Status | Should -Be Succeeded
+            Should -Invoke Start-Service -Times 1 -Exactly -ParameterFilter { $Name -eq 'WSearch' }
+            Should -Invoke Get-Service -Times 2 -Exactly
         }
     }
 }
 
-Describe "Service Provider" -Tag 'Unit' {
-    Context "Provider contract" {
-        It "Should export the live State setter used by the dispatcher" {
-            Get-Command Set-ServiceState -ErrorAction SilentlyContinue | Should -Not -BeNullOrEmpty
-        }
-
-        It "Should not export undefined legacy service helper APIs" {
-            Get-Command Get-AllServiceStates -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
+Describe 'Feature observation and effects' -Tag Unit {
+    BeforeEach {
+        Mock Test-IsAdmin -ModuleName feature { $true }
+        Mock Get-WindowsOptionalFeature -ModuleName feature { param($FeatureName) [pscustomobject]@{FeatureName = $(if ($FeatureName) { $FeatureName }else { 'Alpha' }); State = 'Disabled' } }
+        Mock Enable-WindowsOptionalFeature -ModuleName feature {}
+        Mock Disable-WindowsOptionalFeature -ModuleName feature {}
+    }
+    It 'enumerates the full domain once and avoids eager debug formatting' {
+        Mock Out-String -ModuleName feature { throw 'Unexpected formatting' }
+        Mock Get-WindowsOptionalFeature -ModuleName feature { @(
+                [pscustomobject]@{FeatureName = 'Alpha'; State = 'Enabled' },
+                [pscustomobject]@{FeatureName = 'Beta'; State = 'Disabled' },
+                [pscustomobject]@{FeatureName = 'Removed'; State = 'DisabledWithPayloadRemoved' }
+            ) }
+        $read = Get-FeatureState
+        @($read.Output.Values.Keys | Sort-Object) | Should -Be @('Alpha', 'Beta')
+        $read.Output.Values.Alpha | Should -Be enabled
+        Should -Invoke Get-WindowsOptionalFeature -ModuleName feature -Times 1 -Exactly -ParameterFilter { -not $FeatureName }
+    }
+    It 'queries selected features by exact identity and observes empty selections without I/O' {
+        (Get-FeatureState -Selection @()).Output.Values.Count | Should -Be 0
+        Should -Invoke Get-WindowsOptionalFeature -ModuleName feature -Times 0 -Exactly
+        (Get-FeatureState -Selection Alpha).Output.Values.Alpha | Should -Be disabled
+        Should -Invoke Get-WindowsOptionalFeature -ModuleName feature -Times 1 -Exactly -ParameterFilter { $FeatureName -eq 'Alpha' }
+        Mock Get-WindowsOptionalFeature -ModuleName feature { [pscustomobject]@{FeatureName = 'Other'; State = 'Enabled' } }
+        (Get-FeatureState -Selection 'A*').Output.Missing | Should -Be @('Feature.A*')
+    }
+    It 'fails inaccessible observations and apply without executing platform commands' {
+        Mock Test-IsAdmin -ModuleName feature { $false }
+        (Get-FeatureState).Diagnostics[0].code | Should -Be RequiresAdministrator
+        (Set-FeatureState @{Alpha = 'enabled' }).Status | Should -Be Failed
+        Should -Invoke Get-WindowsOptionalFeature -ModuleName feature -Times 0 -Exactly
+        Should -Invoke Enable-WindowsOptionalFeature -ModuleName feature -Times 0 -Exactly
+    }
+    It 'does not turn a platform read error into an empty successful observation' {
+        Mock Get-WindowsOptionalFeature -ModuleName feature { throw 'controlled read failure' }
+        (Get-FeatureState -Selection Alpha).Status | Should -Be Failed
+        (Set-FeatureState @{Alpha = 'enabled' }).Status | Should -Be Failed
+        Should -Invoke Enable-WindowsOptionalFeature -ModuleName feature -Times 0 -Exactly
+    }
+    It 'reports missing features and pure case-insensitive equality' {
+        Mock Get-WindowsOptionalFeature -ModuleName feature { @() }
+        $read = Get-FeatureState -Selection Missing
+        (Compare-FeatureState $read @{Missing = 'enabled' }).Status | Should -Be Different
+        (Set-FeatureState @{Missing = 'enabled' }).Diagnostics[0].code | Should -Be FeatureNotFound
+        $read = New-WinSpecStateResult Succeeded @{Values = @{Alpha = 'Enabled' }; Missing = @() }
+        (Compare-FeatureState $read @{Alpha = 'ENABLED' }).Status | Should -Be Unchanged
+    }
+    It 'plans without effects and retains restart diagnostics after a real adapter call' {
+        (Set-FeatureState @{Alpha = 'enabled' } -WhatIf).Status | Should -Be Planned
+        Should -Invoke Enable-WindowsOptionalFeature -ModuleName feature -Times 0 -Exactly
+        $result = Set-FeatureState @{Alpha = 'enabled' }
+        $result.Status | Should -Be Succeeded
+        $result.Diagnostics[0].code | Should -Be RestartMayBeRequired
+        Should -Invoke Enable-WindowsOptionalFeature -ModuleName feature -Times 1 -Exactly -ParameterFilter { $NoRestart -and $All }
+    }
+    It 'uses one selected query per desired feature instead of repeating full enumeration' {
+        $desired = @{}; foreach ($i in 1..32) { $desired["F$i"] = 'enabled' }
+        (Set-FeatureState $desired).Output.Resources.Count | Should -Be 32
+        Should -Invoke Get-WindowsOptionalFeature -ModuleName feature -Times 32 -Exactly
+        Should -Invoke Get-WindowsOptionalFeature -ModuleName feature -Times 0 -Exactly -ParameterFilter { -not $FeatureName }
+    }
+    It 'observes dependencies changed by an earlier feature effect' {
+        InModuleScope feature {
+            $script:FeatureData = @{Alpha = 'Disabled'; Beta = 'Disabled' }
+            Mock Get-WindowsOptionalFeature { param($FeatureName) [pscustomobject]@{FeatureName = $FeatureName; State = $script:FeatureData[$FeatureName] } }
+            Mock Enable-WindowsOptionalFeature { $script:FeatureData.Beta = 'Enabled' }
+            $result = Set-FeatureState @{Alpha = 'enabled'; Beta = 'disabled' }
+            @($result.Output.Resources.Status) | Should -Be @('Applied', 'Applied')
+            Should -Invoke Disable-WindowsOptionalFeature -Times 1 -Exactly -ParameterFilter { $FeatureName -eq 'Beta' }
         }
     }
-
-    Context "Get-ServiceState" {
-        It "Should get service state" {
-            InModuleScope service {
-                Mock Get-Service {
-                    return [PSCustomObject]@{
-                        Name = "TestService"
-                        Status = "Running"
-                        StartType = "Automatic"
-                    }
-                }
-
-                $state = Get-ServiceState -ServiceNames @("TestService")
-                $state | Should -Not -BeNullOrEmpty
-                $state.Keys | Should -Contain "TestService"
-            }
-        }
-    }
-
-    Context "Test-ServiceState" {
-        It "Should test service state with desired hashtable" {
-            InModuleScope service {
-                Mock Get-Service {
-                    return [PSCustomObject]@{
-                        Name = "TestService"
-                        Status = "Running"
-                        StartType = "Automatic"
-                    }
-                }
-
-                $desired = @{ TestService = @{ State = "Running"; Startup = "Automatic" } }
-                $result = Test-ServiceState -Desired $desired
-                $result | Should -BeTrue
-            }
-        }
-
-        It "Should accept lowercase spec values for Windows-cased service state" {
-            InModuleScope service {
-                Mock Get-Service {
-                    return [PSCustomObject]@{
-                        Name = "TestService"
-                        Status = "Running"
-                        StartType = "Automatic"
-                    }
-                }
-
-                $desired = @{ TestService = @{ State = "running"; Startup = "automatic" } }
-                $result = Test-ServiceState -Desired $desired
-                $result | Should -BeTrue
-            }
-        }
-
-        It "Should return false when a desired service is missing" {
-            InModuleScope service {
-                Mock Get-Service { return @() }
-
-                $result = Test-ServiceState -Desired @{ MissingService = @{ State = "running" } }
-
-                $result | Should -BeFalse
-            }
-        }
-    }
-
-
-    Context "Service safety boundaries" {
-        It "Should refuse to mutate services when process is not elevated" {
-            InModuleScope service {
-                Mock Test-IsAdmin { return $false }
-                Mock Set-Service { throw "Set-Service should not run without elevation" }
-                Mock Start-Service { throw "Start-Service should not run without elevation" }
-                Mock Stop-Service { throw "Stop-Service should not run without elevation" }
-
-                $output = @(Set-ServiceState `
-                        -Desired @{ wuauserv = @{ Startup = "disabled"; State = "stopped" } } 6>&1)
-                $result = $output[0]
-
-                $output.Count | Should -Be 1
-                $result.Status | Should -Be "Error"
-                $result.Reason | Should -Be "RequiresAdministrator"
-                Should -Invoke Set-Service -Times 0 -Exactly
-                Should -Invoke Start-Service -Times 0 -Exactly
-                Should -Invoke Stop-Service -Times 0 -Exactly
-            }
-        }
-
-        It "Should not manage services outside the built-in safety allow-list" {
-            InModuleScope service {
-                Mock Test-IsAdmin { return $true }
-                Mock Get-ServiceState {
-                    return @{ EventLog = [pscustomobject]@{ Name = "EventLog"; State = "Running"; Startup = "Automatic" } }
-                }
-                Mock Set-Service { throw "Set-Service should not run for unmanaged services" }
-                Mock Stop-Service { throw "Stop-Service should not run for unmanaged services" }
-                Mock Start-Service { throw "Start-Service should not run for unmanaged services" }
-
-                $result = Set-ServiceState -Desired @{ EventLog = @{ State = "stopped"; Startup = "disabled" } }
-
-                $result.EventLog.Status | Should -Be "Error"
-                $result.EventLog.Reason | Should -Be "ServiceNotManaged"
-                Should -Invoke Set-Service -Times 0 -Exactly
-                Should -Invoke Start-Service -Times 0 -Exactly
-                Should -Invoke Stop-Service -Times 0 -Exactly
-            }
-        }
-
-        It "Should filter explicit service export requests to the safety allow-list" {
-            InModuleScope service {
-                Mock Get-Service {
-                    return @(
-                        [pscustomobject]@{ Name = "wuauserv"; Status = "Running"; StartType = "Manual" },
-                        [pscustomobject]@{ Name = "EventLog"; Status = "Running"; StartType = "Automatic" }
-                    )
-                }
-
-                $state = Export-ServiceState -ServiceNames @("wuauserv", "EventLog")
-
-                $state.ContainsKey("wuauserv") | Should -BeTrue
-                $state.ContainsKey("EventLog") | Should -BeFalse
-            }
-        }
-    }
-
-    Context "Set-ServiceState" {
-        It "Should process service state with WhatIf" {
-            InModuleScope service {
-                Mock Get-Service {
-                    return [PSCustomObject]@{
-                        Name = "TestService"
-                        Status = "Stopped"
-                        StartType = "Manual"
-                    }
-                }
-                Mock Start-Service { }
-                Mock Stop-Service { }
-                Mock Set-Service { }
-                Mock Test-IsAdmin { return $true }
-            }
-
-            { Set-ServiceState -Desired @{ TestService = @{ State = "Running" } } -WhatIf } | Should -Not -Throw
-        }
-    }
-
-    Context "Compare-ServiceState" {
-        It "Should treat lowercase desired values as equal to Windows-cased service state" {
-            InModuleScope service {
-                $system = @{ TestService = @{ State = "Running"; Startup = "Automatic" } }
-                $desired = @{ TestService = @{ State = "running"; Startup = "automatic" } }
-                $diffs = Compare-ServiceState -System $system -Desired $desired
-
-                @($diffs).Count | Should -Be 1
-                @($diffs)[0].Type | Should -Be "Equal"
-            }
-        }
-
-        It "Should emit leaf rows for changed service fields" {
-            InModuleScope service {
-                $system = @{ TestService = @{ State = "Stopped"; Startup = "Manual" } }
-                $desired = @{ TestService = @{ State = "running"; Startup = "automatic" } }
-                $diffs = @(Compare-ServiceState -System $system -Desired $desired)
-
-                $diffs.Count | Should -Be 2
-                $diffs.Path | Should -Contain "Service.TestService.State"
-                $diffs.Path | Should -Contain "Service.TestService.Startup"
-            }
-        }
-
-        It "Should not report omitted system services as removed in sparse desired specs" {
-            InModuleScope service {
-                $system = @{
-                    TestService = @{ State = "Running"; Startup = "Automatic" }
-                    OtherService = @{ State = "Stopped"; Startup = "Manual" }
-                }
-                $desired = @{ TestService = @{ State = "running"; Startup = "automatic" } }
-                $diffs = @(Compare-ServiceState -System $system -Desired $desired)
-
-                $diffs | Where-Object Type -EQ "Removed" | Should -BeNullOrEmpty
-            }
-        }
+    It 'preserves successful siblings when one feature write fails' {
+        Mock Enable-WindowsOptionalFeature -ModuleName feature { if ($FeatureName -eq 'Alpha') { throw 'denied' } }
+        $result = Set-FeatureState @{Alpha = 'enabled'; Beta = 'enabled' }
+        $result.Status | Should -Be Failed
+        @($result.Output.Resources.Status | Sort-Object) | Should -Be @('Applied', 'Failed')
     }
 }
